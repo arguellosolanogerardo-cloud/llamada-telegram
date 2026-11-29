@@ -1383,6 +1383,81 @@ def obtener_pista_oficial_3am(ahora: datetime | None = None) -> dict | None:
     return None
 
 
+def obtener_pista_meditacion_pareja_3am(ahora: datetime | None = None) -> dict | None:
+    """
+    Para los días del Mensaje #1101 al #1113 (29 nov al 11 dic 2026), construye y descarga
+    de forma determinista la Pista #2 oficial: la Meditación del MISMO número, programada para
+    reproducirse automáticamente 30 minutos después de finalizar el Mensaje #N.
+    """
+    try:
+        os.makedirs(CARPETA_MEDITACIONES, exist_ok=True)
+        tz_col = ZoneInfo("America/Bogota")
+        if ahora is None:
+            ahora = datetime.now(tz_col)
+            if ahora.hour < 4:
+                ahora -= timedelta(days=1)
+        hoy_str = ahora.strftime("%d/%m/%Y")
+        hoy_iso = ahora.strftime("%Y-%m-%d")
+
+        from schedule_meditaciones import (
+            obtener_tipo_y_numero_fecha,
+            es_dia_con_meditacion_pareja,
+            ESPERA_MEDITACION_PAREJA_MIN,
+        )
+        tipo_oficial, num_oficial = obtener_tipo_y_numero_fecha(ahora.date())
+
+        # Respetar override explícito de administrador si cambió el audio principal fuera de 1101..1113
+        ruta_meta = os.path.join(CARPETA_MEDITACIONES, "meta_hoy.json")
+        if os.path.exists(ruta_meta):
+            try:
+                with open(ruta_meta, "r", encoding="utf-8") as fm:
+                    meta = json.load(fm)
+                f_meta = meta.get("fecha_tarea_admin") or meta.get("fecha_iso")
+                if f_meta and (f_meta == hoy_str or f_meta == hoy_iso) and meta.get("admin_override"):
+                    if meta.get("numero") and meta.get("tipo"):
+                        num_oficial = int(meta["numero"])
+                        tipo_oficial = str(meta["tipo"]).upper()
+            except Exception:
+                pass
+
+        if not es_dia_con_meditacion_pareja(tipo_oficial, num_oficial):
+            return None
+
+        info_med = identificar_audio_catalogo(f"meditacion {num_oficial}") or {
+            "numero": int(num_oficial),
+            "tipo": "MEDITACION",
+            "titulo": f"Meditación #{num_oficial}",
+            "fecha": ahora.strftime("%d/%m/%y"),
+            "maestro": "Alaniso",
+            "detectado_como": "MEDITACION",
+        }
+        info_med = dict(info_med)
+        info_med.pop("cola_audios", None)
+        info_med["tipo"] = "MEDITACION"
+        info_med["numero"] = int(num_oficial)
+        info_med["fecha_tarea_admin"] = hoy_str
+        info_med["fecha_iso"] = hoy_iso
+        info_med["es_oficial_3am"] = False
+        info_med["es_oficial_pareja_30m"] = True
+        info_med["es_adicional"] = True
+        info_med["es_mario"] = False
+        info_med["espera_post_meditacion_min"] = ESPERA_MEDITACION_PAREJA_MIN
+
+        print(f"🧘 Asegurando Pista #2 Oficial (+{ESPERA_MEDITACION_PAREJA_MIN} min): MEDITACION #{num_oficial} (para hoy {hoy_str})...")
+        r_drive = obtener_o_descargar_audio("MEDITACION", int(num_oficial))
+        if r_drive and os.path.exists(r_drive) and os.path.getsize(r_drive) > 5000:
+            return {
+                "ruta": r_drive,
+                "info": info_med,
+                "titulo": info_med.get("titulo", f"Meditación #{num_oficial}"),
+                "es_oficial_3am": False,
+                "es_oficial_pareja_30m": True,
+            }
+    except Exception as e_mp:
+        print("Nota en obtener_pista_meditacion_pareja_3am:", e_mp)
+    return None
+
+
 async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list, hoy_str: str | None = None) -> list[dict]:
     """
     Sincroniza la cola de reproducción local (en GitHub Actions) con:
@@ -1400,15 +1475,22 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
         if not hoy_str:
             hoy_str = ahora.strftime("%d/%m/%Y")
 
-        from schedule_meditaciones import obtener_tipo_y_numero_fecha
+        from schedule_meditaciones import (
+            obtener_tipo_y_numero_fecha,
+            es_dia_con_meditacion_pareja,
+            ESPERA_MEDITACION_PAREJA_MIN,
+        )
         tipo_oficial_3am, num_oficial_3am = obtener_tipo_y_numero_fecha(ahora.date())
+        requiere_pareja_30m = es_dia_con_meditacion_pareja(tipo_oficial_3am, num_oficial_3am)
 
         def _es_pista_oficial_3am(item_p: dict) -> bool:
             if not isinstance(item_p, dict):
                 return False
+            inf_p = item_p.get("info") or {}
+            if item_p.get("es_oficial_pareja_30m") or inf_p.get("es_oficial_pareja_30m"):
+                return False
             if item_p.get("es_oficial_3am"):
                 return True
-            inf_p = item_p.get("info") or {}
             if inf_p.get("es_oficial_3am"):
                 return True
             if inf_p.get("es_mario") or inf_p.get("es_adicional"):
@@ -1416,6 +1498,18 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
             num_p = str(inf_p.get("numero") or "").strip()
             tipo_p = str(inf_p.get("tipo") or "").strip().upper()
             return bool(num_p and num_p == str(num_oficial_3am) and (not tipo_p or tipo_p == tipo_oficial_3am))
+
+        def _es_pista_pareja_30m(item_p: dict) -> bool:
+            if not isinstance(item_p, dict):
+                return False
+            inf_p = item_p.get("info") or {}
+            if item_p.get("es_oficial_pareja_30m") or inf_p.get("es_oficial_pareja_30m"):
+                return True
+            if not requiere_pareja_30m or inf_p.get("es_mario"):
+                return False
+            num_p = str(inf_p.get("numero") or "").strip()
+            tipo_p = str(inf_p.get("tipo") or "").strip().upper()
+            return bool(num_p == str(num_oficial_3am) and "MEDITACI" in tipo_p)
 
         import unicodedata
         def _norm_tit_cmp(texto: str) -> str:
@@ -1438,8 +1532,13 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
                     return True
                 if mid_c and str(inf_ex.get("msg_id_audio") or "").strip() == mid_c:
                     return True
-                if num_c and str(inf_ex.get("numero") or "").strip() == num_c and str(inf_ex.get("tipo") or "").strip().upper() == tipo_c:
+                num_ex = str(inf_ex.get("numero") or "").strip()
+                tipo_ex = str(inf_ex.get("tipo") or "").strip().upper()
+                if num_c and num_ex == num_c and tipo_ex == tipo_c:
                     return True
+                # No confundir MENSAJE #N con MEDITACION #N por coincidencia parcial de título
+                if num_c and num_ex and tipo_c and tipo_ex and tipo_c != tipo_ex:
+                    continue
                 tit_ex_norm = _norm_tit_cmp(it_ex.get("titulo") or inf_ex.get("titulo") or "")
                 if tit_c_norm and tit_ex_norm and len(tit_c_norm) > 5:
                     if tit_c_norm == tit_ex_norm or tit_c_norm in tit_ex_norm or tit_ex_norm in tit_c_norm:
@@ -1450,13 +1549,21 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
 
         hubo_cambios = False
 
-        # 0. BLINDAJE INQUEBRANTABLE: Garantizar que la Pista #1 Oficial de las 3:00 AM esté presente en la cola
+        # 0. BLINDAJE INQUEBRANTABLE: Garantizar Pista #1 Oficial de las 3:00 AM y (para 1101..1113) Pista #2 Meditación (+30 min)
         if not any(_es_pista_oficial_3am(it) for it in cola_actual):
             pista_3am = await asyncio.to_thread(obtener_pista_oficial_3am, ahora)
             if pista_3am:
                 cola_actual.insert(0, pista_3am)
                 hubo_cambios = True
                 print(f"🛡️ Blindaje 3:00 AM: Pista #1 oficial insertada al frente -> {pista_3am.get('titulo')}")
+
+        if requiere_pareja_30m and not any(_es_pista_pareja_30m(it) for it in cola_actual):
+            pista_pareja = await asyncio.to_thread(obtener_pista_meditacion_pareja_3am, ahora)
+            if pista_pareja:
+                pos_ins = 1 if cola_actual and _es_pista_oficial_3am(cola_actual[0]) else len(cola_actual)
+                cola_actual.insert(pos_ins, pista_pareja)
+                hubo_cambios = True
+                print(f"🛡️ Blindaje 3:00 AM (+{ESPERA_MEDITACION_PAREJA_MIN} min): Meditación pareja #{num_oficial_3am} insertada -> {pista_pareja.get('titulo')}")
 
         # 1. Consultar /estado_cola en Render
         def _fetch_estado_render():
@@ -1472,17 +1579,26 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
         if isinstance(datos_render, dict) and datos_render.get("status") == "ok" and datos_render.get("fecha") == hoy_str:
             items_remotos = []
             vistos_r_keys = set()
+            def _key_remoto(inf_obj: dict) -> str:
+                vid_k = str(inf_obj.get("video_id") or "").strip().lower()
+                if vid_k:
+                    return f"vid:{vid_k}"
+                num_k = str(inf_obj.get("numero") or "").strip()
+                tipo_k = str(inf_obj.get("tipo") or "").strip().lower()
+                if num_k:
+                    return f"{tipo_k}:{num_k}"
+                return _norm_tit_cmp(inf_obj.get("titulo") or "").strip().lower()
             for c_rem in (datos_render.get("cola_hoy") or []):
                 if isinstance(c_rem, dict) and c_rem.get("info"):
                     inf_c = c_rem["info"]
-                    k_c = str(inf_c.get("video_id") or inf_c.get("numero") or _norm_tit_cmp(inf_c.get("titulo") or "") or "").strip().lower()
+                    k_c = _key_remoto(inf_c)
                     if k_c and k_c not in vistos_r_keys:
                         vistos_r_keys.add(k_c)
                         items_remotos.append(inf_c)
             info_h_rem = datos_render.get("info_hoy") or {}
             for c_aud in (info_h_rem.get("cola_audios") or []):
                 if isinstance(c_aud, dict):
-                    k_c = str(c_aud.get("video_id") or c_aud.get("numero") or _norm_tit_cmp(c_aud.get("titulo") or "") or "").strip().lower()
+                    k_c = _key_remoto(c_aud)
                     if k_c and k_c not in vistos_r_keys:
                         vistos_r_keys.add(k_c)
                         items_remotos.append(c_aud)
@@ -1629,7 +1745,10 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
             tipo_c = str(inf_c.get("tipo") or "").strip().upper()
             t_norm = _norm_tit_cmp(it_c.get("titulo") or inf_c.get("titulo") or "")
 
-            if _es_pista_oficial_3am(it_c):
+            if _es_pista_oficial_3am(it_c) or _es_pista_pareja_30m(it_c):
+                if num_c and f"{tipo_c}_{num_c}" in vistos_num_tipo:
+                    hubo_cambios = True
+                    continue
                 cola_limpia.append(it_c)
                 if vid_c: vistos_vid.add(vid_c)
                 if num_c: vistos_num_tipo.add(f"{tipo_c}_{num_c}")
@@ -1659,12 +1778,19 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
 
         if len(cola_limpia) > 1:
             pistas_3am = [c for c in cola_limpia if _es_pista_oficial_3am(c)]
-            adicionales = [c for c in cola_limpia if not _es_pista_oficial_3am(c)]
+            pistas_pareja = [c for c in cola_limpia if _es_pista_pareja_30m(c) and not _es_pista_oficial_3am(c)]
+            adicionales = [c for c in cola_limpia if not _es_pista_oficial_3am(c) and not _es_pista_pareja_30m(c)]
             if pistas_3am:
+                for pp in pistas_pareja:
+                    if isinstance(pp.get("info"), dict):
+                        pp["info"]["es_oficial_pareja_30m"] = True
+                        pp["info"]["es_adicional"] = True
+                        if not pp["info"].get("espera_post_meditacion_min"):
+                            pp["info"]["espera_post_meditacion_min"] = ESPERA_MEDITACION_PAREJA_MIN
                 for ad in adicionales:
                     if isinstance(ad.get("info"), dict):
                         ad["info"]["es_adicional"] = True
-                cola_limpia = [pistas_3am[0]] + adicionales
+                cola_limpia = [pistas_3am[0]] + pistas_pareja[:1] + adicionales
 
         if cola_actual != cola_limpia:
             cola_actual[:] = cola_limpia
@@ -1698,20 +1824,33 @@ async def buscar_audio_meditacion(client, entidad, admin_ids) -> tuple[str | Non
 
         cola_base = []
 
-        # 1. PRIORIDAD #1 INQUEBRANTABLE: Meditación Oficial programada a las 3:00 AM
+        # 1. PRIORIDAD #1 INQUEBRANTABLE: Mensaje/Meditación Oficial programada a las 3:00 AM
         pista_oficial = await asyncio.to_thread(obtener_pista_oficial_3am, ahora)
         if pista_oficial:
             cola_base.append(pista_oficial)
 
+        # 1b. PISTA #2 OFICIAL (+30 MIN): Para MENSAJE #1101..#1113, anexar automáticamente MEDITACION #N
+        pista_pareja = await asyncio.to_thread(obtener_pista_meditacion_pareja_3am, ahora)
+        if pista_pareja:
+            cola_base.append(pista_pareja)
+
         # 2. Conservar únicamente pistas adicionales legítimas guardadas previamente en cola_hoy.json para hoy
         cola_guardada = cargar_cola_hoy()
         if cola_guardada:
-            num_of = str(((pista_oficial or {}).get("info") or {}).get("numero") or "").strip()
+            inf_of = (pista_oficial or {}).get("info") or {}
+            num_of = str(inf_of.get("numero") or "").strip()
+            tipo_of = str(inf_of.get("tipo") or "").strip().upper()
+            inf_par = (pista_pareja or {}).get("info") or {}
+            num_par = str(inf_par.get("numero") or "").strip()
+            tipo_par = str(inf_par.get("tipo") or "").strip().upper()
             for item_g in cola_guardada:
                 inf_g = item_g.get("info") or {}
                 num_g = str(inf_g.get("numero") or "").strip()
-                if num_of and num_g == num_of and not inf_g.get("es_mario"):
+                tipo_g = str(inf_g.get("tipo") or "").strip().upper()
+                if num_of and num_g == num_of and (not tipo_g or not tipo_of or tipo_g == tipo_of) and not inf_g.get("es_mario"):
                     continue  # Ya está en Pista #1
+                if num_par and num_g == num_par and tipo_g == tipo_par and not inf_g.get("es_mario"):
+                    continue  # Ya está en Pista #2 (Meditación pareja +30 min)
                 if isinstance(inf_g, dict):
                     inf_g["es_adicional"] = True
                 cola_base.append(item_g)

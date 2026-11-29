@@ -2035,9 +2035,11 @@ def obtener_info_tarea_hoy() -> dict | None:
                 items_c = dc.get("cola", []) if isinstance(dc, dict) else (dc if isinstance(dc, list) else [])
                 validos_c = [it.get("info") for it in items_c if isinstance(it, dict) and it.get("info")]
                 if validos_c:
-                    # Garantizar SIEMPRE que la Meditación Oficial de las 3:00 AM esté en la posición #1 (índice 0)
+                    # Garantizar SIEMPRE que la Pista Oficial de las 3:00 AM esté en la posición #1 (índice 0)
+                    # comparando (tipo, numero) para no eliminar la Meditación #N pareja del Mensaje #N (1101..1113)
                     if info_valida and not info_valida.get("es_mario"):
                         num_base = str(info_valida.get("numero", "")).strip()
+                        tipo_base = str(info_valida.get("tipo", "")).strip().upper()
                         if num_base:
                             base_copia = dict(info_valida)
                             base_copia.pop("cola_audios", None)
@@ -2045,7 +2047,9 @@ def obtener_info_tarea_hoy() -> dict | None:
                             resto_c = [
                                 dict(v, es_adicional=True)
                                 for v in validos_c
-                                if str(v.get("numero", "")).strip() != num_base or v.get("es_mario")
+                                if v.get("es_mario")
+                                or str(v.get("numero", "")).strip() != num_base
+                                or (tipo_base and str(v.get("tipo", "")).strip().upper() != tipo_base)
                             ]
                             validos_c = [base_copia] + resto_c
                     if len(validos_c) > 1:
@@ -2054,6 +2058,49 @@ def obtener_info_tarea_hoy() -> dict | None:
                         info_valida["cola_audios"] = validos_c
         except Exception:
             pass
+
+    # 4b. Regla oficial 1101..1113: asegurar que la Meditación pareja (+30 min) siempre figure en cola_audios
+    try:
+        from schedule_meditaciones import es_dia_con_meditacion_pareja, ESPERA_MEDITACION_PAREJA_MIN
+        if info_valida and not info_valida.get("es_mario") and es_dia_con_meditacion_pareja(info_valida.get("tipo"), info_valida.get("numero")):
+            num_par = int(str(info_valida.get("numero")).strip())
+            cola_exist = list(info_valida.get("cola_audios") or [])
+            if not cola_exist:
+                base_clean = dict(info_valida)
+                base_clean.pop("cola_audios", None)
+                base_clean["es_oficial_3am"] = True
+                cola_exist = [base_clean]
+            ya_med = any(
+                isinstance(c, dict)
+                and str(c.get("numero", "")).strip() == str(num_par)
+                and "MEDITACI" in str(c.get("tipo", "")).upper()
+                and not c.get("es_mario")
+                for c in cola_exist
+            )
+            if not ya_med:
+                med_par = identificar_audio_catalogo(texto=f"meditacion {num_par}") or {
+                    "numero": num_par,
+                    "tipo": "MEDITACION",
+                    "titulo": f"Meditación #{num_par}",
+                    "fecha": info_valida.get("fecha", ""),
+                    "maestro": "Alaniso",
+                    "detectado_como": "MEDITACION",
+                }
+                med_par = dict(med_par)
+                med_par.pop("cola_audios", None)
+                med_par["tipo"] = "MEDITACION"
+                med_par["numero"] = num_par
+                med_par["fecha_tarea_admin"] = hoy_str
+                med_par["fecha_iso"] = hoy_iso
+                med_par["es_oficial_3am"] = False
+                med_par["es_oficial_pareja_30m"] = True
+                med_par["es_adicional"] = True
+                med_par["es_mario"] = False
+                med_par["espera_post_meditacion_min"] = ESPERA_MEDITACION_PAREJA_MIN
+                cola_exist.insert(1, med_par)
+                info_valida["cola_audios"] = cola_exist
+    except Exception:
+        pass
 
     # 5. Si logramos resolver info_valida, sincronizar meta_hoy.json para hoy
     if info_valida:

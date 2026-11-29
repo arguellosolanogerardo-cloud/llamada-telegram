@@ -279,9 +279,25 @@ SECUENCIA = _generar_secuencia()
 # ----------------------------------------------------------------------
 #  Ancla Matemática Oficial del Calendario (Indestructible e Inquebrantable)
 #  Base: Domingo 8 de Noviembre de 2026 -> Mensaje #1080 (Índice 0 de SECUENCIA)
+#  Del Mensaje #1101 (Dom 29 nov 2026) al #1113 (Vie 11 dic 2026):
+#  cada día suena MENSAJE #N y 30 min después de finalizar suena MEDITACION #N.
 # ----------------------------------------------------------------------
 FECHA_ANCLA_BASE = datetime(2026, 11, 8, tzinfo=TZ_OFFSET).date()
 INDICE_ANCLA_BASE = 0  # SECUENCIA[0] == {"tipo": "MENSAJE", "numero": 1080}
+RANGO_PAREJA_MEDITACION_INICIO = 1101
+RANGO_PAREJA_MEDITACION_FIN = 1113
+ESPERA_MEDITACION_PAREJA_MIN = 30
+
+def es_dia_con_meditacion_pareja(tipo: str, numero: int | str | None) -> bool:
+    """Retorna True si el par (tipo, numero) corresponde a MENSAJE #1101..#1113,
+    donde 30 minutos después de terminar el Mensaje #N se reproduce automáticamente la Meditación #N."""
+    if not tipo or numero is None or str(numero).strip() == "":
+        return False
+    try:
+        n = int(str(numero).strip())
+    except (TypeError, ValueError):
+        return False
+    return "MENSAJE" in str(tipo).upper() and RANGO_PAREJA_MEDITACION_INICIO <= n <= RANGO_PAREJA_MEDITACION_FIN
 
 def obtener_indice_para_fecha(fecha=None) -> int:
     """Calcula deterministamente el índice en SECUENCIA para una fecha dada (Colombia UTC-5)."""
@@ -298,6 +314,25 @@ def obtener_item_fecha(fecha=None) -> dict:
     """Retorna el diccionario {'tipo': ..., 'numero': ...} oficial para una fecha dada."""
     idx = obtener_indice_para_fecha(fecha)
     return SECUENCIA[idx]
+
+def obtener_items_oficiales_fecha(fecha=None) -> list[dict]:
+    """Retorna la lista oficial de prácticas programadas para una fecha dada.
+    Para MENSAJE #1101..#1113 retorna [MENSAJE #N, MEDITACION #N (+30 min)].
+    Para el resto de días retorna únicamente [item_principal]."""
+    principal = dict(obtener_item_fecha(fecha))
+    principal["es_oficial_3am"] = True
+    principal["es_adicional"] = False
+    items = [principal]
+    if es_dia_con_meditacion_pareja(principal["tipo"], principal["numero"]):
+        items.append({
+            "tipo": "MEDITACION",
+            "numero": int(principal["numero"]),
+            "es_oficial_3am": False,
+            "es_oficial_pareja_30m": True,
+            "es_adicional": True,
+            "espera_post_meditacion_min": ESPERA_MEDITACION_PAREJA_MIN,
+        })
+    return items
 
 def obtener_tipo_y_numero_fecha(fecha=None) -> tuple[str, int]:
     """Retorna la tupla (tipo, numero) oficial para una fecha dada."""
@@ -542,6 +577,40 @@ def programar_meditacion_diaria(forzar: bool = False) -> None:
     info_cat["fecha_iso"] = fecha_hoy_iso
     info_cat["indice_secuencia"] = indice
     info_cat["timestamp_programacion"] = ahora.isoformat()
+    info_cat["es_oficial_3am"] = True
+    info_cat["es_adicional"] = False
+
+    # ── PISTA #2 OFICIAL (+30 MIN): MEDITACIÓN DEL MISMO NÚMERO PARA MENSAJES 1101..1113 ──
+    info_med_pareja = None
+    if es_dia_con_meditacion_pareja(tipo, numero):
+        try:
+            from catalogo_audios import identificar_audio_catalogo
+            info_med_pareja = identificar_audio_catalogo(texto=f"meditacion {numero}")
+        except Exception as e_mp:
+            print(f"Nota consultando Meditación pareja #{numero}: {e_mp}")
+        if not info_med_pareja:
+            info_med_pareja = {
+                "numero": numero,
+                "tipo": "MEDITACION",
+                "titulo": f"Meditación #{numero}",
+                "fecha": ahora.strftime("%d/%m/%y"),
+                "maestro": "Alaniso",
+                "detectado_como": "MEDITACION",
+            }
+        info_med_pareja = dict(info_med_pareja)
+        info_med_pareja["tipo"] = "MEDITACION"
+        info_med_pareja["numero"] = int(numero)
+        info_med_pareja["fecha_tarea_admin"] = fecha_hoy_display
+        info_med_pareja["fecha_iso"] = fecha_hoy_iso
+        info_med_pareja["es_oficial_3am"] = False
+        info_med_pareja["es_oficial_pareja_30m"] = True
+        info_med_pareja["es_adicional"] = True
+        info_med_pareja["es_mario"] = False
+        info_med_pareja["espera_post_meditacion_min"] = ESPERA_MEDITACION_PAREJA_MIN
+        info_cat["cola_audios"] = [
+            {k: v for k, v in info_cat.items() if k != "cola_audios"},
+            info_med_pareja,
+        ]
 
     # ── LIMPIAR CUALQUIER COLA O AUDIO NO REPRODUCIDO DEL DÍA ANTERIOR ──
     try:
@@ -566,15 +635,23 @@ def programar_meditacion_diaria(forzar: bool = False) -> None:
         pre_renderizar_video_meditacion_hoy()
     except Exception as e_pr:
         print(f"Nota pre-renderizado 3 AM: {e_pr}")
+    cola_inicial = [{
+        "ruta": str((MEDIT_DIR / "meditacion_hoy.mp3").resolve()),
+        "info": {k: v for k, v in info_cat.items() if k != "cola_audios"},
+        "titulo": f"{tipo.title()} #{numero} - {info_cat.get('titulo', '')}".strip(" -")
+    }]
+    if info_med_pareja:
+        cola_inicial.append({
+            "ruta": str((MEDIT_DIR / f"meditacion_{numero}.mp3").resolve()),
+            "info": info_med_pareja,
+            "titulo": f"Meditación #{numero} - {info_med_pareja.get('titulo', '')}".strip(" -")
+        })
     _guardar_json(MEDIT_DIR / "cola_hoy.json", {
         "fecha": fecha_hoy_display,
-        "cola": [{
-            "ruta": str((MEDIT_DIR / "meditacion_hoy.mp3").resolve()),
-            "info": info_cat,
-            "titulo": f"{tipo.title()} #{numero} - {info_cat.get('titulo', '')}".strip(" -")
-        }]
+        "cola": cola_inicial
     })
-    print(f"✅ meta_hoy.json y cola_hoy.json inicializados limpios: {tipo} #{numero} para {fecha_hoy_display}")
+    print(f"✅ meta_hoy.json y cola_hoy.json inicializados limpios: {tipo} #{numero}"
+          f"{f' + Meditación #{numero} (+{ESPERA_MEDITACION_PAREJA_MIN} min)' if info_med_pareja else ''} para {fecha_hoy_display}")
 
     # ── AÑADIR AL LOG HISTÓRICO ──
     log = _cargar_json(LOG_FILE)

@@ -621,9 +621,11 @@ def generar_anuncio_tarea(info: dict | list, fecha_str: str = None) -> str:
                 titulo = it.get("titulo", "")
                 maestro = it.get("maestro", "Alaniso")
                 icono = "🧘" if tipo == "Meditación" else "📜"
+                espera_m = int(it.get("espera_post_meditacion_min") or 0)
+                nota_espera = f"\n    ⏳ **Inicio automático:** {espera_m} minutos después de finalizar el audio anterior" if espera_m > 0 else ""
                 bloques_items.append(
                     f"{idx}️⃣ {icono} **{tipo} #{num}:** «{titulo}»\n"
-                    f"    👤 **Maestro:** {maestro} | 📅 **Grabación original:** {fecha_orig}"
+                    f"    👤 **Maestro:** {maestro} | 📅 **Grabación original:** {fecha_orig}{nota_espera}"
                 )
         txt_items = "\n\n".join(bloques_items)
         return (
@@ -890,6 +892,32 @@ def publicar_tarea_dia(parametro: str, fecha_param: str = None, msg_id_audio: in
         print(f"No se encontró información en el catálogo para: {parametro}")
         return None
 
+    # Regla oficial 1101..1113: si se programa un MENSAJE #1101..#1113, anexar automáticamente
+    # la MEDITACIÓN del mismo número para reproducirse 30 minutos después de finalizar el Mensaje.
+    try:
+        from schedule_meditaciones import es_dia_con_meditacion_pareja, ESPERA_MEDITACION_PAREJA_MIN
+        if len(items) == 1 and es_dia_con_meditacion_pareja(items[0].get("tipo"), items[0].get("numero")):
+            num_par = int(str(items[0]["numero"]).strip())
+            med_par = identificar_audio_catalogo(texto=f"meditacion {num_par}") or {
+                "numero": num_par,
+                "tipo": "MEDITACION",
+                "titulo": f"Meditación #{num_par}",
+                "fecha": items[0].get("fecha", ""),
+                "maestro": "Alaniso",
+                "detectado_como": "MEDITACION",
+            }
+            med_par = dict(med_par)
+            med_par["tipo"] = "MEDITACION"
+            med_par["numero"] = num_par
+            med_par["es_oficial_3am"] = False
+            med_par["es_oficial_pareja_30m"] = True
+            med_par["es_adicional"] = True
+            med_par["es_mario"] = False
+            med_par["espera_post_meditacion_min"] = ESPERA_MEDITACION_PAREJA_MIN
+            items = [dict(items[0], es_oficial_3am=True, es_adicional=False), med_par]
+    except Exception as e_par:
+        print(f"Nota agregando meditación pareja 1101..1113: {e_par}")
+
     info = items[0]
 
     carp_med_pub = os.path.join("data", "meditaciones")
@@ -911,59 +939,73 @@ def publicar_tarea_dia(parametro: str, fecha_param: str = None, msg_id_audio: in
     if CHAT_ID and (forzar_audio or not msg_id_audio) and info.get("numero"):
         try:
             from drive_manager import obtener_o_descargar_audio
-            tipo_raw = str(info.get("tipo", "MEDITACION")).upper()
-            t_nombre = "Meditación" if "MEDITACI" in tipo_raw else "Mensaje"
-            num_int = int(str(info["numero"]).strip())
-
-            print(f"🔍 Buscando audio para {t_nombre} #{num_int} en Google Drive...")
-            ruta_audio_desc = obtener_o_descargar_audio(info.get("tipo", "MEDITACION"), num_int)
-            if ruta_audio_desc and os.path.exists(ruta_audio_desc):
-                cap_audio = (
-                    f"🧘 **{t_nombre} #{num_int}**\n"
-                    f"📌 **Título:** «{info.get('titulo', '')}»\n"
-                    f"👤 **Maestro:** {info.get('maestro', 'Alaniso')}\n"
-                    f"🗓️ **Grabación original:** {info.get('fecha_original') or info.get('fecha', '')}\n\n"
-                    f"🎧 Audio oficial para la práctica de hoy."
+            bot_u_tarea = obtener_info_bot()
+            for idx_sub, item_sub in enumerate(items):
+                if not item_sub.get("numero"):
+                    continue
+                if idx_sub == 0 and msg_id_audio and not forzar_audio:
+                    continue
+                tipo_raw = str(item_sub.get("tipo", "MEDITACION")).upper()
+                t_nombre = "Meditación" if "MEDITACI" in tipo_raw else "Mensaje"
+                ico_sub = "🧘" if t_nombre == "Meditación" else "📜"
+                num_int = int(str(item_sub["numero"]).strip())
+                espera_sub = int(item_sub.get("espera_post_meditacion_min") or 0)
+                nota_sub = (
+                    f"\n⏳ Se reproducirá automáticamente **{espera_sub} minutos después** de finalizar el Mensaje #{num_int}."
+                    if espera_sub > 0 else ""
                 )
-                bot_u_tarea = obtener_info_bot()
-                clean_t = "mensaje" if "MENSAJE" in tipo_raw else "meditacion"
-                param_priv = f"audio_{clean_t}_{num_int}"
-                teclado_aud = {
-                    "inline_keyboard": [[
-                        {"text": "📥 RECIBIR AUDIO EN MI TELEGRAM PRIVADO 🎧", "url": f"https://t.me/{bot_u_tarea}?start={param_priv}"}
-                    ]]
-                } if bot_u_tarea else None
 
-                r_tarjeta_hd = os.path.join(carp_med_pub, f"tarjeta_audio_{num_int}.png")
-                r_tarjeta_thumb = os.path.join(carp_med_pub, f"cover_audio_{num_int}.jpg")
-                res_tarj = generar_tarjeta_audio(r_tarjeta_hd, r_tarjeta_thumb, info)
+                print(f"🔍 Buscando audio para {t_nombre} #{num_int} en Google Drive...")
+                ruta_audio_desc = obtener_o_descargar_audio(item_sub.get("tipo", "MEDITACION"), num_int)
+                if ruta_audio_desc and os.path.exists(ruta_audio_desc):
+                    cap_audio = (
+                        f"{ico_sub} **{t_nombre} #{num_int}**\n"
+                        f"📌 **Título:** «{item_sub.get('titulo', '')}»\n"
+                        f"👤 **Maestro:** {item_sub.get('maestro', 'Alaniso')}\n"
+                        f"🗓️ **Grabación original:** {item_sub.get('fecha_original') or item_sub.get('fecha', '')}\n\n"
+                        f"🎧 Audio oficial para la práctica de hoy.{nota_sub}"
+                    )
+                    clean_t = "mensaje" if "MENSAJE" in tipo_raw else "meditacion"
+                    param_priv = f"audio_{clean_t}_{num_int}"
+                    teclado_aud = {
+                        "inline_keyboard": [[
+                            {"text": "📥 RECIBIR AUDIO EN MI TELEGRAM PRIVADO 🎧", "url": f"https://t.me/{bot_u_tarea}?start={param_priv}"}
+                        ]]
+                    } if bot_u_tarea else None
 
-                # 1. ENVIAR PRIMERO EL AUDIO MP3 (para que quede ARRIBA y se pueda dar play de inmediato)
-                print(f"Subiendo archivo de audio al grupo {CHAT_ID}...")
-                ok_aud, m_id_aud, f_id_aud = enviar_audio(
-                    CHAT_ID,
-                    ruta_audio_desc,
-                    caption=cap_audio,
-                    title=f"{t_nombre} #{num_int} - {info.get('titulo', '')}",
-                    performer=info.get('maestro', 'Alaniso'),
-                    reply_markup=teclado_aud,
-                    thumbnail=r_tarjeta_thumb if (res_tarj and os.path.exists(r_tarjeta_thumb)) else None
-                )
-                if ok_aud:
-                    msg_id_audio = m_id_aud
-                    info["file_id"] = f_id_aud
-                    info["msg_id_audio"] = m_id_aud
-                    print(f"✅ Audio oficial publicado en el grupo: msg_id={m_id_aud}")
+                    r_tarjeta_hd = os.path.join(carp_med_pub, f"tarjeta_audio_{clean_t}_{num_int}.png")
+                    r_tarjeta_thumb = os.path.join(carp_med_pub, f"cover_audio_{clean_t}_{num_int}.jpg")
+                    res_tarj = generar_tarjeta_audio(r_tarjeta_hd, r_tarjeta_thumb, item_sub)
 
-                # 2. ENVIAR LA TARJETA GRÁFICA HD (debajo del audio)
-                if res_tarj and os.path.exists(r_tarjeta_hd):
-                    enviar_foto(CHAT_ID, r_tarjeta_hd, caption=f"✨ **{t_nombre} #{num_int}** — «{info.get('titulo', '')}»", reply_markup=teclado_aud)
-                    print("✅ Tarjeta gráfica HD enviada al grupo.")
+                    # 1. ENVIAR PRIMERO EL AUDIO MP3 (para que quede ARRIBA y se pueda dar play de inmediato)
+                    print(f"Subiendo archivo de audio ({t_nombre} #{num_int}) al grupo {CHAT_ID}...")
+                    ok_aud, m_id_aud, f_id_aud = enviar_audio(
+                        CHAT_ID,
+                        ruta_audio_desc,
+                        caption=cap_audio,
+                        title=f"{t_nombre} #{num_int} - {item_sub.get('titulo', '')}",
+                        performer=item_sub.get('maestro', 'Alaniso'),
+                        reply_markup=teclado_aud,
+                        thumbnail=r_tarjeta_thumb if (res_tarj and os.path.exists(r_tarjeta_thumb)) else None
+                    )
+                    if ok_aud:
+                        if idx_sub == 0:
+                            msg_id_audio = m_id_aud
+                        item_sub["file_id"] = f_id_aud
+                        item_sub["msg_id_audio"] = m_id_aud
+                        print(f"✅ Audio oficial ({t_nombre} #{num_int}) publicado en el grupo: msg_id={m_id_aud}")
+
+                    # 2. ENVIAR LA TARJETA GRÁFICA HD (debajo del audio)
+                    if res_tarj and os.path.exists(r_tarjeta_hd):
+                        enviar_foto(CHAT_ID, r_tarjeta_hd, caption=f"✨ **{t_nombre} #{num_int}** — «{item_sub.get('titulo', '')}»", reply_markup=teclado_aud)
+                        print(f"✅ Tarjeta gráfica HD ({t_nombre} #{num_int}) enviada al grupo.")
+                    guardar_audio_registrado(item_sub, file_id=item_sub.get("file_id"), msg_id=item_sub.get("msg_id_audio"))
         except Exception as e_aud_pub:
             print(f"⚠️ Nota descargando/publicando audio en el grupo: {e_aud_pub}")
 
-    # Guardar audio registrado para acceso inmediato en privado
-    guardar_audio_registrado(info, file_id=info.get("file_id"), msg_id=msg_id_audio)
+    # Guardar audio(s) registrado(s) para acceso inmediato en privado
+    for item_reg in items:
+        guardar_audio_registrado(item_reg, file_id=item_reg.get("file_id"), msg_id=item_reg.get("msg_id_audio") or (msg_id_audio if item_reg is info else None))
 
     # Guardar metadatos del día y reiniciar cola_hoy.json limpia
     try:
@@ -987,11 +1029,17 @@ def publicar_tarea_dia(parametro: str, fecha_param: str = None, msg_id_audio: in
         # Dejar cola_hoy.json limpia únicamente con la(s) pista(s) de la tarea oficial
         cola_limpia = []
         for idx_it, it_p in enumerate(items, 1):
-            r_it = os.path.join(carp_med_pub, "meditacion_hoy.mp3" if idx_it == 1 else f"meditacion_hoy_{idx_it}.mp3")
-            t_it = "Meditación" if "MEDITACI" in str(it_p.get("tipo", "MEDITACION")).upper() else "Mensaje"
+            t_raw_it = str(it_p.get("tipo", "MEDITACION")).upper()
+            t_it = "Meditación" if "MEDITACI" in t_raw_it else "Mensaje"
+            t_slug_it = "mensaje" if "MENSAJE" in t_raw_it else "meditacion"
+            num_it = str(it_p.get("numero") or "").strip()
+            r_it = os.path.join(carp_med_pub, f"{t_slug_it}_{num_it}.mp3" if num_it else ("meditacion_hoy.mp3" if idx_it == 1 else f"meditacion_hoy_{idx_it}.mp3"))
+            info_it_final = dict(it_p)
+            if idx_it == 1 and msg_id_audio and not info_it_final.get("msg_id_audio"):
+                info_it_final["msg_id_audio"] = msg_id_audio
             cola_limpia.append({
                 "ruta": os.path.abspath(r_it),
-                "info": dict(it_p, msg_id_audio=msg_id_audio) if idx_it == 1 and msg_id_audio else it_p,
+                "info": info_it_final,
                 "titulo": f"{t_it} #{it_p.get('numero', '')} - {it_p.get('titulo', '')}".strip(" -#")
             })
         with open(os.path.join(carp_med_pub, "cola_hoy.json"), "w", encoding="utf-8") as fc:
@@ -1047,7 +1095,12 @@ def publicar_tarea_dia(parametro: str, fecha_param: str = None, msg_id_audio: in
         f"👇 *Toca los botones oficiales para escuchar el audio en el grupo o recibirlo en tu privado.*"
     )
     if len(items) > 1:
-        txt_extra = "\n".join(f"• **{it.get('tipo', 'Audio').title()} #{it.get('numero')}:** «{it.get('titulo')}»" for it in items)
+        def _fmt_linea_cap(it):
+            t_lbl = "Meditación" if "MEDITACI" in str(it.get("tipo", "")).upper() else "Mensaje"
+            esp = int(it.get("espera_post_meditacion_min") or 0)
+            suf = f" *(+{esp} min después de terminar)*" if esp > 0 else ""
+            return f"• **{t_lbl} #{it.get('numero')}:** «{it.get('titulo')}»{suf}"
+        txt_extra = "\n".join(_fmt_linea_cap(it) for it in items)
         caption_grupo = (
             f"🕊️✨ **T A R E A   D E L   D Í A** ✨🕊️\n"
             f"🗓️ **{dia_semana_nombre.upper()}  {fecha_final}**\n\n"
