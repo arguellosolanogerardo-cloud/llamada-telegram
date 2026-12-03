@@ -1,6 +1,9 @@
 name: Llamada diaria Telegram
 
 on:
+  schedule:
+    # 7:56 PM Colombia (UTC-5) = 00:56 UTC
+    - cron: "56 0 * * *"
   workflow_dispatch:
     inputs:
       grupo:
