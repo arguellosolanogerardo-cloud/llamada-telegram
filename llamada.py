@@ -1960,7 +1960,7 @@ async def _conectar_cliente_robusto():
                     await client.disconnect()
                 except Exception:
                     pass
-                raise RuntimeError("TG_SESSION no autorizada o revocada en Telegram.")
+                sys.exit(2)
 
             me_check = await client.get_me()
             if me_check is None:
@@ -1979,6 +1979,16 @@ async def _conectar_cliente_robusto():
                 client = None
             if "TG_SESSION no autorizada" in str(e_conn):
                 raise
+            if nom_err in ("AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "SessionRevokedError"):
+                msg_fatal = (
+                    f"🚨 ALERTA CRÍTICA (Llamada 7:56 PM):\n"
+                    f"La sesión TG_SESSION fue invalidada por Telegram ({nom_err}) por uso simultáneo en dos IPs o revocación.\n"
+                    f"No se reintenta porque esta sesión ya no sirve.\n"
+                    f"Acción requerida: ejecuta generar_sesion.py en tu PC y actualiza el Secret TG_SESSION en GitHub."
+                )
+                print(msg_fatal)
+                notificar_alerta_dueno(msg_fatal)
+                sys.exit(2)
             segs_espera = getattr(e_conn, "seconds", None) or (4 * intento)
             if intento < 5:
                 print(f"⏳ Esperando {segs_espera}s antes de reintentar conexión...")

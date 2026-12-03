@@ -143,9 +143,10 @@ def limpiar_sala_notificaciones(chat_id: int | str) -> int:
         except Exception:
             pass
 
-    # 2. Si cuenta con credenciales Telethon (TG_SESSION), realizar escaneo profundo
-    log_debug(f"Verificando Telethon: TG_SESSION={bool(TG_SESSION)}, TG_API_ID={bool(TG_API_ID)}, TG_API_HASH={bool(TG_API_HASH)}")
-    if TG_SESSION and TG_API_ID and TG_API_HASH:
+    # 2. Si cuenta con credenciales Telethon (TG_SESSION), realizar escaneo profundo (desactivado en Render para evitar AuthKeyDuplicatedError)
+    en_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+    log_debug(f"Verificando Telethon: TG_SESSION={bool(TG_SESSION)}, TG_API_ID={bool(TG_API_ID)}, TG_API_HASH={bool(TG_API_HASH)}, en_render={en_render}")
+    if TG_SESSION and TG_API_ID and TG_API_HASH and not en_render:
         try:
             from telethon import TelegramClient
             from telethon.sessions import StringSession

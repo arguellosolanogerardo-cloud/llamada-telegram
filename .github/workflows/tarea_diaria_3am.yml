@@ -13,6 +13,10 @@ on:
         required: false
         default: 'false'
 
+concurrency:
+  group: tg-session-exclusive
+  cancel-in-progress: false
+
 jobs:
   publicar_o_despertar:
     runs-on: ubuntu-latest

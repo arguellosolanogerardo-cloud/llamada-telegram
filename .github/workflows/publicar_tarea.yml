@@ -16,6 +16,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: tg-session-exclusive
+  cancel-in-progress: false
+
 jobs:
   publicar:
     runs-on: ubuntu-latest

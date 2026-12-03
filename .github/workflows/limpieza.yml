@@ -2,8 +2,8 @@ name: Limpieza periódica Telegram
 
 on:
   schedule:
-    # Cada 9 días a las 3:15 am Colombia (UTC-5) = 08:15 UTC
-    - cron: "15 8 */9 * *"
+    # Cada 9 días a las 3:30 am Colombia (UTC-5) = 08:30 UTC (evita cruce con tarea_diaria_3am)
+    - cron: "30 8 */9 * *"
   workflow_dispatch:
     inputs:
       modo_profundo:
@@ -11,6 +11,10 @@ on:
         required: true
         default: true
         type: boolean
+
+concurrency:
+  group: tg-session-exclusive
+  cancel-in-progress: false
 
 jobs:
   limpieza:

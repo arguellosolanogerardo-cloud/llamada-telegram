@@ -3,6 +3,10 @@ name: Cerrar llamada Telegram (si < 5 usuarios)
 on:
   workflow_dispatch:   # Permite disparar manualmente o mediante webhook dedicado
 
+concurrency:
+  group: tg-session-exclusive
+  cancel-in-progress: false
+
 jobs:
   cerrar-llamada:
     runs-on: ubuntu-latest

@@ -29,8 +29,8 @@ on:
       - '.github/workflows/llamada.yml'
 
 concurrency:
-  group: ${{ github.event_name == 'push' && 'diagnostico-llamada' || 'llamada-telegram' }}
-  cancel-in-progress: true
+  group: tg-session-exclusive
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   abrir-llamada:
@@ -87,6 +87,10 @@ jobs:
             if [ $EXIT_CODE -eq 0 ]; then
               echo "✅ llamada.py finalizó correctamente (código 0 tras ${ELAPSED}s)."
               exit 0
+            fi
+            if [ $EXIT_CODE -eq 2 ]; then
+              echo "🚨 Sesión TG_SESSION invalidada o no autorizada (código 2). No se reintenta."
+              exit 2
             fi
             echo "⚠️ llamada.py terminó con código de error $EXIT_CODE tras ${ELAPSED}s."
             if [ $ELAPSED -ge 1200 ]; then
