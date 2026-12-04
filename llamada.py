@@ -2795,8 +2795,21 @@ async def main() -> None:
 
             try:
                 if modo_j == "reproduccion" and ruta_activa_audio and os.path.exists(ruta_activa_audio):
-                    t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
-                    t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
+                    t_ini_job = job.get("t_inicio")
+                    t_fin_job = job.get("t_fin")
+                    if t_ini_job is not None and t_fin_job is not None and float(t_fin_job) > float(t_ini_job):
+                        t_ini = max(0.0, float(t_ini_job))
+                        t_fin = float(t_fin_job)
+                        if dur_pista_actual > 0:
+                            t_fin = min(dur_pista_actual, t_fin)
+                        if t_fin - t_ini > 300.0:
+                            t_ini = t_fin - 300.0
+                        if t_fin - t_ini < 1.0:
+                            t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
+                            t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
+                    else:
+                        t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
+                        t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
                     ruta_src_audio = ruta_activa_audio
                     ruta_src_video = ruta_caratula_actual if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual)) else None
                 elif modo_j == "vivo" and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:

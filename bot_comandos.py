@@ -1312,6 +1312,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                 modo_req = str(datos.get("modo", "reproduccion")).strip().lower()
                 timestamp_t = float(datos.get("timestamp_t", 0.0))
                 ventana_seg = float(datos.get("ventana_seg", 120.0))
+                t_inicio_req = datos.get("t_inicio", None)
+                t_fin_req = datos.get("t_fin", None)
 
                 from captura_viral import validar_init_data_telegram
                 info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
@@ -1337,7 +1339,9 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "es_admin": es_admin,
                     "titulo": str(datos.get("titulo", "")).strip(),
                     "timestamp_t": timestamp_t,
-                    "ventana_seg": max(10.0, min(300.0, ventana_seg)),
+                    "t_inicio": float(t_inicio_req) if t_inicio_req is not None else None,
+                    "t_fin": float(t_fin_req) if t_fin_req is not None else None,
+                    "ventana_seg": max(5.0, min(300.0, ventana_seg)),
                     "modo": modo_req,
                     "created_at": time.time(),
                 }
@@ -1476,6 +1480,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                 modo_req = str(datos.get("modo", "reproduccion")).strip().lower()
                 timestamp_t = float(datos.get("timestamp_t", 0.0))
                 ventana_seg = float(datos.get("ventana_seg", 120.0))
+                t_inicio_req = datos.get("t_inicio", None)
+                t_fin_req = datos.get("t_fin", None)
 
                 from captura_viral import validar_init_data_telegram
                 info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
@@ -1501,7 +1507,9 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "es_admin": es_admin,
                     "titulo": str(datos.get("titulo", "")).strip(),
                     "timestamp_t": timestamp_t,
-                    "ventana_seg": max(10.0, min(300.0, ventana_seg)),
+                    "t_inicio": float(t_inicio_req) if t_inicio_req is not None else None,
+                    "t_fin": float(t_fin_req) if t_fin_req is not None else None,
+                    "ventana_seg": max(5.0, min(300.0, ventana_seg)),
                     "modo": modo_req,
                     "created_at": time.time(),
                 }

@@ -97,17 +97,52 @@
         </div>
       </div>
 
-      <!-- Selector de ventana retroactiva -->
-      <div class="space-y-2">
+      <!-- Recortador estilo YouTube Clips con corchetes de inicio y fin exactos -->
+      <div class="space-y-2.5">
         <div class="flex items-center justify-between text-xs">
-          <span class="text-slate-300 font-medium">⏱️ Retroceder antes del doble clic:</span>
-          <span id="range-label" class="font-mono text-emerald-400 font-semibold">00:00 → 00:00</span>
+          <span class="text-slate-300 font-medium">✂️ Tramo exacto del clip:</span>
+          <span id="range-label" class="font-mono text-emerald-400 font-semibold">00:00 → 00:00 (0s)</span>
         </div>
+
+        <!-- Barra de tiempo con corchetes deslizables -->
+        <div id="trim-track" class="relative h-11 bg-slate-950 border border-slate-700 rounded-xl select-none touch-none overflow-hidden px-3 flex items-center">
+          <div class="w-full h-2 bg-slate-800 rounded-full relative">
+            <div id="trim-selection" class="absolute top-0 bottom-0 bg-emerald-500/80 rounded-full"></div>
+          </div>
+          <!-- Corchete Inicio [ -->
+          <div id="handle-start" role="slider" aria-label="Inicio del clip"
+               class="absolute top-1 bottom-1 w-5 -ml-2.5 bg-emerald-400 hover:bg-emerald-300 text-slate-950 rounded-md shadow-lg flex items-center justify-center font-black text-xs cursor-ew-resize z-10">
+            [
+          </div>
+          <!-- Corchete Fin ] -->
+          <div id="handle-end" role="slider" aria-label="Fin del clip"
+               class="absolute top-1 bottom-1 w-5 -ml-2.5 bg-sky-400 hover:bg-sky-300 text-slate-950 rounded-md shadow-lg flex items-center justify-center font-black text-xs cursor-ew-resize z-10">
+            ]
+          </div>
+        </div>
+
+        <!-- Ajuste fino segundo a segundo -->
+        <div class="flex items-center justify-between gap-2 text-[11px]">
+          <div class="flex items-center gap-1">
+            <span class="text-emerald-400 font-semibold">[ Inicio:</span>
+            <button id="btn-start-minus" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200">-1s</button>
+            <span id="lbl-start-time" class="font-mono text-white px-1">00:00</span>
+            <button id="btn-start-plus" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200">+1s</button>
+          </div>
+          <div class="flex items-center gap-1">
+            <span class="text-sky-400 font-semibold">Fin ]:</span>
+            <button id="btn-end-minus" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200">-1s</button>
+            <span id="lbl-end-time" class="font-mono text-white px-1">00:00</span>
+            <button id="btn-end-plus" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200">+1s</button>
+          </div>
+        </div>
+
+        <!-- Atajos rápidos -->
         <div class="grid grid-cols-4 gap-2">
-          <button data-sec="30" class="win-btn py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-30s</button>
-          <button data-sec="60" class="win-btn py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-1 min</button>
-          <button data-sec="120" class="win-btn active py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs">-2 min</button>
-          <button data-sec="180" class="win-btn py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-3 min</button>
+          <button data-sec="30" class="win-btn py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-30s</button>
+          <button data-sec="60" class="win-btn py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-1 min</button>
+          <button data-sec="120" class="win-btn active py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-xs">-2 min</button>
+          <button data-sec="180" class="win-btn py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-3 min</button>
         </div>
       </div>
 
@@ -299,9 +334,95 @@
       requestAnimationFrame(drawFrame);
     }
 
+    const trimTrack = document.getElementById('trim-track');
+    const trimSelection = document.getElementById('trim-selection');
+    const handleStart = document.getElementById('handle-start');
+    const handleEnd = document.getElementById('handle-end');
+    const lblStartTime = document.getElementById('lbl-start-time');
+    const lblEndTime = document.getElementById('lbl-end-time');
+
+    let trimBoundMin = 0;
+    let trimBoundMax = 180;
+    let trimStart = 0;
+    let trimEnd = 120;
+    const MIN_CLIP_SEC = 5;
+    const MAX_CLIP_SEC = 300;
+
+    function renderTrimmer() {
+      const span = Math.max(1, trimBoundMax - trimBoundMin);
+      const pStart = Math.max(0, Math.min(100, ((trimStart - trimBoundMin) / span) * 100));
+      const pEnd = Math.max(0, Math.min(100, ((trimEnd - trimBoundMin) / span) * 100));
+      trimSelection.style.left = `${pStart}%`;
+      trimSelection.style.width = `${Math.max(1, pEnd - pStart)}%`;
+      handleStart.style.left = `calc(${pStart}% * 0.92 + 4%)`;
+      handleEnd.style.left = `calc(${pEnd}% * 0.92 + 4%)`;
+      const durClip = Math.max(1, Math.round(trimEnd - trimStart));
+      rangeLabel.textContent = `${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)} (${durClip}s)`;
+      lblStartTime.textContent = fmtMMSS(trimStart);
+      lblEndTime.textContent = fmtMMSS(trimEnd);
+    }
+
+    function applyPresetWindow(winSec) {
+      trimEnd = Math.min(trimBoundMax, Math.max(trimBoundMin + MIN_CLIP_SEC, capturedT));
+      trimStart = Math.max(trimBoundMin, trimEnd - winSec);
+      if (trimEnd - trimStart < MIN_CLIP_SEC) {
+        trimStart = Math.max(trimBoundMin, trimEnd - MIN_CLIP_SEC);
+      }
+      renderTrimmer();
+    }
+
+    function setupBracketDrag(handleEl, isStart) {
+      let dragging = false;
+      handleEl.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        handleEl.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      });
+      handleEl.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const rect = trimTrack.getBoundingClientRect();
+        const pad = 12;
+        const usableW = Math.max(1, rect.width - pad * 2);
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - pad) / usableW));
+        const val = Math.round(trimBoundMin + ratio * (trimBoundMax - trimBoundMin));
+        if (isStart) {
+          trimStart = Math.max(trimBoundMin, Math.min(trimEnd - MIN_CLIP_SEC, val));
+          if (trimEnd - trimStart > MAX_CLIP_SEC) trimStart = trimEnd - MAX_CLIP_SEC;
+        } else {
+          trimEnd = Math.min(trimBoundMax, Math.max(trimStart + MIN_CLIP_SEC, val));
+          if (trimEnd - trimStart > MAX_CLIP_SEC) trimEnd = trimStart + MAX_CLIP_SEC;
+        }
+        renderTrimmer();
+      });
+      const stopDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        loadMoonFrame(isStart ? trimStart : trimEnd, getActiveTitle());
+      };
+      handleEl.addEventListener('pointerup', stopDrag);
+      handleEl.addEventListener('pointercancel', stopDrag);
+    }
+    setupBracketDrag(handleStart, true);
+    setupBracketDrag(handleEnd, false);
+
+    function nudgeTrim(isStart, delta) {
+      if (isStart) {
+        trimStart = Math.max(trimBoundMin, Math.min(trimEnd - MIN_CLIP_SEC, trimStart + delta));
+        if (trimEnd - trimStart > MAX_CLIP_SEC) trimStart = trimEnd - MAX_CLIP_SEC;
+      } else {
+        trimEnd = Math.min(trimBoundMax, Math.max(trimStart + MIN_CLIP_SEC, trimEnd + delta));
+        if (trimEnd - trimStart > MAX_CLIP_SEC) trimEnd = trimStart + MAX_CLIP_SEC;
+      }
+      renderTrimmer();
+      loadMoonFrame(isStart ? trimStart : trimEnd, getActiveTitle());
+    }
+    document.getElementById('btn-start-minus').addEventListener('click', () => nudgeTrim(true, -1));
+    document.getElementById('btn-start-plus').addEventListener('click', () => nudgeTrim(true, 1));
+    document.getElementById('btn-end-minus').addEventListener('click', () => nudgeTrim(false, -1));
+    document.getElementById('btn-end-plus').addEventListener('click', () => nudgeTrim(false, 1));
+
     function updateRangeLabel() {
-      const start = Math.max(0, capturedT - selectedWindowSec);
-      rangeLabel.textContent = `${fmtMMSS(start)} → ${fmtMMSS(capturedT)} (-${selectedWindowSec}s)`;
+      applyPresetWindow(selectedWindowSec);
     }
 
     const customTitleInput = document.getElementById('custom-title-input');
@@ -348,12 +469,19 @@
       setTimeout(() => { flashEl.style.opacity = '0'; }, 180);
 
       capturedT = currentPosition();
+      const durMax = state.duracion_seg > 0 ? state.duracion_seg : Math.max(180, capturedT + 30);
+      trimBoundMin = Math.max(0, Math.floor(capturedT - 300));
+      trimBoundMax = Math.min(Math.ceil(durMax), Math.ceil(capturedT + 30));
+      if (trimBoundMax - trimBoundMin < MIN_CLIP_SEC) {
+        trimBoundMin = 0;
+        trimBoundMax = Math.max(MIN_CLIP_SEC, Math.ceil(durMax));
+      }
       capturedDataUrl = canvas.toDataURL('image/png');
       previewImg.src = capturedDataUrl;
       if (customTitleInput) customTitleInput.value = state.titulo || '';
       resetClipDownloadBtn();
-      updateRangeLabel();
-      loadMoonFrame(capturedT, getActiveTitle());
+      applyPresetWindow(selectedWindowSec);
+      loadMoonFrame(trimEnd, getActiveTitle());
 
       jobStatus.classList.add('hidden');
       const blockedLive = state.modo === 'vivo' && !state.es_admin;
@@ -366,7 +494,7 @@
 
     if (btnApplyTitle) {
       btnApplyTitle.addEventListener('click', () => {
-        loadMoonFrame(capturedT, getActiveTitle());
+        loadMoonFrame(trimEnd, getActiveTitle());
       });
     }
 
@@ -400,7 +528,7 @@
       if (!capturedDataUrl) return;
       const a = document.createElement('a');
       a.href = capturedDataUrl;
-      a.download = `momento_${fmtMMSS(capturedT).replace(':', '-')}.jpg`;
+      a.download = `momento_${fmtMMSS(trimEnd).replace(':', '-')}.jpg`;
       a.click();
     });
 
@@ -408,17 +536,16 @@
       if (!readyClipUrl) return;
       const a = document.createElement('a');
       a.href = readyClipUrl;
-      a.download = `clip_viral_${fmtMMSS(capturedT).replace(':', '-')}.mp4`;
+      a.download = `clip_especial_${fmtMMSS(trimStart).replace(':', '-')}_a_${fmtMMSS(trimEnd).replace(':', '-')}.mp4`;
       document.body.appendChild(a);
       a.click();
       a.remove();
     });
 
     document.getElementById('btn-share-whatsapp').addEventListener('click', async () => {
-      const start = Math.max(0, capturedT - selectedWindowSec);
       const tit = getActiveTitle();
       const clipFull = readyClipUrl ? `\n🎥 Video MP4: ${window.location.origin}${readyClipUrl}` : '';
-      const text = `✨ Momento especial: "${tit}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})${clipFull}`;
+      const text = `✨ Momento especial: "${tit}" (${fmtMMSS(trimStart)} - ${fmtMMSS(trimEnd)})${clipFull}`;
       if (navigator.share && capturedDataUrl) {
         try {
           const blob = await (await fetch(capturedDataUrl)).blob();
@@ -431,10 +558,9 @@
     });
 
     document.getElementById('btn-share-telegram').addEventListener('click', () => {
-      const start = Math.max(0, capturedT - selectedWindowSec);
       const tit = getActiveTitle();
       const clipFull = readyClipUrl ? `${window.location.origin}${readyClipUrl}` : window.location.href;
-      const text = `✨ Momento especial: "${tit}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})`;
+      const text = `✨ Momento especial: "${tit}" (${fmtMMSS(trimStart)} - ${fmtMMSS(trimEnd)})`;
       if (tg && tg.switchInlineQuery) {
         tg.switchInlineQuery(text, ['users', 'groups', 'channels']);
       } else {
@@ -446,7 +572,7 @@
       btnShareRoom.disabled = true;
       resetClipDownloadBtn();
       jobStatus.classList.remove('hidden');
-      jobStatus.textContent = '⏳ Generando captura + clip MP4 y enviando al chat del grupo...';
+      jobStatus.textContent = `⏳ Generando clip (${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)}) y enviando al chat del grupo...`;
 
       try {
         const res = await fetch('/api/solicitar_captura', {
@@ -455,8 +581,10 @@
           body: JSON.stringify({
             init_data: tg ? tg.initData : '',
             titulo: getActiveTitle(),
-            timestamp_t: capturedT,
-            ventana_seg: selectedWindowSec,
+            timestamp_t: trimEnd,
+            t_inicio: trimStart,
+            t_fin: trimEnd,
+            ventana_seg: Math.max(MIN_CLIP_SEC, trimEnd - trimStart),
             modo: state.modo || 'reproduccion'
           })
         });
