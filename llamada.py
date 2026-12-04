@@ -2929,7 +2929,7 @@ async def main() -> None:
                         {"text": "✋ Limpiar Turnos", "callback_data": "panel_limpiarturnos"},
                     ],
                     [
-                        {"text": "🎬 Pantalla Viral (Doble Clic)", "web_app": {"url": f"{URL_RENDER_VIRAL}/webapp/captura"}},
+                        {"text": "🎬 Pantalla Viral (Doble Clic)", "url": f"{URL_RENDER_VIRAL}/webapp/captura"},
                         {"text": "📸 Capturar (-2m)", "callback_data": "panel_capturar_viral"},
                     ]
                 ]
