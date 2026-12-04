@@ -1240,8 +1240,9 @@ class HealthHandler(BaseHTTPRequestHandler):
                 from captura_viral import validar_init_data_telegram
                 info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
                 if not info_web and os.environ.get("DEV_LOCAL_TEST") != "1":
-                    self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
-                    return
+                    if init_data or modo_req == "vivo":
+                        self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
+                        return
 
                 u_obj = (info_web or {}).get("user") or {}
                 uid = int(u_obj.get("id", 0) or 0)
@@ -1370,8 +1371,9 @@ class HealthHandler(BaseHTTPRequestHandler):
                 from captura_viral import validar_init_data_telegram
                 info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
                 if not info_web and os.environ.get("DEV_LOCAL_TEST") != "1":
-                    self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
-                    return
+                    if init_data or modo_req == "vivo":
+                        self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
+                        return
 
                 u_obj = (info_web or {}).get("user") or {}
                 uid = int(u_obj.get("id", 0) or 0)
