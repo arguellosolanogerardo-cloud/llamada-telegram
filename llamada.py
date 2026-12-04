@@ -385,21 +385,23 @@ async def limpiar_mensajes_temporales(client, entidad, ids_a_borrar: set) -> Non
         print("Ventanas y avisos temporales eliminados con Bot API.")
 
 
-def enviar_foto_con_bot(ruta_foto: str, caption: str = "") -> None:
-    if not BOT_TOKEN or not ruta_foto or not os.path.exists(ruta_foto):
+def _enviar_media_con_bot(endpoint: str, field_name: str, ruta_archivo: str, mime_type: str, caption: str = "", reply_markup: dict = None, timeout_sec: int = 45) -> None:
+    if not BOT_TOKEN or not ruta_archivo or not os.path.exists(ruta_archivo):
         return
     boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}"
     try:
-        with open(ruta_foto, "rb") as f:
+        with open(ruta_archivo, "rb") as f:
             file_bytes = f.read()
 
         body = bytearray()
         body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{CHAT_ID}\r\n".encode())
         if caption:
             body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode())
-        filename = os.path.basename(ruta_foto)
-        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n".encode())
+        if reply_markup:
+            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"reply_markup\"\r\n\r\n{json.dumps(reply_markup)}\r\n".encode())
+        filename = os.path.basename(ruta_archivo)
+        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n".encode())
         body.extend(file_bytes)
         body.extend(f"\r\n--{boundary}--\r\n".encode())
 
@@ -408,10 +410,18 @@ def enviar_foto_con_bot(ruta_foto: str, caption: str = "") -> None:
             data=bytes(body),
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
         )
-        with urllib.request.urlopen(req, timeout=30) as r:
-            print("Foto del podio enviada con bot exitosamente:", r.status)
+        with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+            print(f"Media ({endpoint}) enviado con bot exitosamente:", r.status)
     except Exception as e:
-        print("Nota enviando foto con bot:", e)
+        print(f"Nota enviando media ({endpoint}) con bot:", e)
+
+
+def enviar_foto_con_bot(ruta_foto: str, caption: str = "", reply_markup: dict = None) -> None:
+    _enviar_media_con_bot("sendPhoto", "photo", ruta_foto, "image/jpeg", caption=caption, reply_markup=reply_markup, timeout_sec=30)
+
+
+def enviar_video_con_bot(ruta_video: str, caption: str = "", reply_markup: dict = None) -> None:
+    _enviar_media_con_bot("sendVideo", "video", ruta_video, "video/mp4", caption=caption, reply_markup=reply_markup, timeout_sec=90)
 
 
 def generar_sonido_campana_gong(ruta_salida: str = os.path.join(CARPETA_MEDITACIONES, "campana.wav"), duracion: float = 3.5) -> str:
@@ -2669,15 +2679,16 @@ async def main() -> None:
 
                     @tgcalls.on_update(pt_filters.stream_frame(Direction.INCOMING, Device.MICROPHONE))
                     async def _on_frames_entrantes(_, update):
-                        fh = grabador.get("fh")
-                        if not fh or grabacion_pausada or grabacion_cancelada:
-                            return
                         try:
                             bloque = mezclar_pcm_s16le([fr.frame for fr in update.frames])
                             if bloque:
-                                fh.write(bloque)
-                                grabador["frames"] += 1
-                                grabador["bytes"] += len(bloque)
+                                if ring_buffer_vivo is not None and not grabacion_cancelada:
+                                    ring_buffer_vivo.append(bloque)
+                                fh = grabador.get("fh")
+                                if fh and not grabacion_pausada and not grabacion_cancelada:
+                                    fh.write(bloque)
+                                    grabador["frames"] += 1
+                                    grabador["bytes"] += len(bloque)
                             ahora_g = time.time()
                             if ahora_g - grabador["ultimo_log"] > 300:
                                 grabador["ultimo_log"] = ahora_g
@@ -2744,6 +2755,151 @@ async def main() -> None:
         tarea_preparacion_recursos: asyncio.Task | None = None
         recursos_meditacion_preparados: dict = {}
 
+        try:
+            from captura_viral import (
+                RingBufferAudioVivo,
+                calcular_ventana_retroactiva,
+                formatear_mm_ss,
+                generar_captura_momento,
+                recortar_clip_retroactivo,
+            )
+            ring_buffer_vivo = RingBufferAudioVivo(max_seconds=180.0, sample_rate=GRAB_SAMPLE_RATE, channels=GRAB_CANALES)
+        except Exception as e_cv_imp:
+            print("Nota importando captura_viral:", e_cv_imp)
+            ring_buffer_vivo = None
+
+        URL_RENDER_VIRAL = os.environ.get("URL_RENDER_BOT", "https://bot-meditaciones.onrender.com").rstrip("/")
+
+        def procesar_solicitud_captura_sync(job: dict) -> None:
+            if ring_buffer_vivo is None:
+                return
+            modo_j = str(job.get("modo", "reproduccion")).strip().lower()
+            uid_j = int(job.get("user_id", 0) or 0)
+            uname_j = str(job.get("user_name") or "Participante").strip()
+            es_adm_j = bool(job.get("es_admin")) or (uid_j in admin_ids)
+            if modo_j == "vivo" and not es_adm_j:
+                return
+
+            ventana_j = float(job.get("ventana_seg", 120.0) or 120.0)
+            ts_id = int(time.time() * 1000)
+            carp_tmp = os.path.join(CARPETA_MEDITACIONES, "capturas_virales")
+            os.makedirs(carp_tmp, exist_ok=True)
+            ruta_jpg = os.path.join(carp_tmp, f"captura_{ts_id}.jpg")
+            ruta_mp4 = os.path.join(carp_tmp, f"clip_{ts_id}.mp4")
+            ruta_wav_tmp = None
+
+            pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
+            info_obj = (pista_obj or {}).get("info") or {}
+            titulo_j = str(info_obj.get("titulo") or (pista_obj or {}).get("titulo") or "Sesión en Sala").strip()
+            maestro_j = str(info_obj.get("maestro") or "").strip()
+
+            try:
+                if modo_j == "reproduccion" and ruta_activa_audio and os.path.exists(ruta_activa_audio):
+                    t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
+                    t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
+                    ruta_src_audio = ruta_activa_audio
+                    ruta_src_video = ruta_caratula_actual if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual)) else None
+                elif modo_j == "vivo" and ring_buffer_vivo.duration_seconds() >= 2.0:
+                    ruta_wav_tmp = os.path.join(carp_tmp, f"vivo_{ts_id}.wav")
+                    dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=ventana_j)
+                    if dur_exp <= 1.0:
+                        return
+                    t_ini, t_fin = 0.0, dur_exp
+                    titulo_j = "Momento en Vivo (Micrófono de Sala)"
+                    maestro_j = "Participación en Directo"
+                    ruta_src_audio = ruta_wav_tmp
+                    ruta_src_video = None
+                else:
+                    return
+
+                img_gen = generar_captura_momento(
+                    ruta_salida=ruta_jpg,
+                    titulo=titulo_j,
+                    maestro=maestro_j,
+                    t_inicio=t_ini,
+                    t_fin=t_fin,
+                    capturado_por=uname_j,
+                    ruta_video=ruta_src_video,
+                    modo=modo_j,
+                )
+                clip_gen = recortar_clip_retroactivo(
+                    ruta_audio=ruta_src_audio,
+                    t_inicio=t_ini,
+                    t_fin=t_fin,
+                    ruta_salida=ruta_mp4,
+                    ruta_video=ruta_src_video,
+                    ruta_imagen_fallback=img_gen,
+                )
+
+                rango_str = f"{formatear_mm_ss(t_ini)} → {formatear_mm_ss(t_fin)}"
+                caption = (
+                    f"✨ Momento Viral Capturado\n"
+                    f"🎵 {titulo_j}\n"
+                    f"⏱️ Tramo: {rango_str}\n"
+                    f"📸 Capturado por: {uname_j}"
+                )
+                texto_share = urllib.parse.quote(f"✨ Momento viral: {titulo_j} ({rango_str})")
+                markup_share = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "💬 Compartir en WhatsApp", "url": f"https://wa.me/?text={texto_share}"},
+                            {"text": "✈️ Reenviar en Telegram", "url": f"https://t.me/share/url?url=https://t.me&text={texto_share}"},
+                        ]
+                    ]
+                }
+
+                if img_gen:
+                    enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share if not clip_gen else None)
+                if clip_gen:
+                    enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
+            except Exception as e_proc_cap:
+                print("Nota procesando captura viral:", e_proc_cap)
+            finally:
+                for tmp_f in (ruta_wav_tmp, ruta_jpg, ruta_mp4):
+                    if tmp_f and os.path.exists(tmp_f):
+                        try:
+                            os.remove(tmp_f)
+                        except Exception:
+                            pass
+
+        async def background_viral_sync():
+            while True:
+                await asyncio.sleep(2.0)
+                try:
+                    pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
+                    info_obj = (pista_obj or {}).get("info") or {}
+                    es_repro = bool(reproduciendo_meditacion and ruta_activa_audio and os.path.exists(ruta_activa_audio))
+                    payload_sync = {
+                        "activo": True if (es_repro or (ring_buffer_vivo and ring_buffer_vivo.duration_seconds() >= 2.0)) else False,
+                        "modo": "reproduccion" if es_repro else "vivo",
+                        "titulo": str(info_obj.get("titulo") or (pista_obj or {}).get("titulo") or "Micrófono en Vivo en Sala"),
+                        "maestro": str(info_obj.get("maestro") or ("" if es_repro else "Sala en Directo")),
+                        "posicion_seg": round(posicion_actual(), 2) if es_repro else round(ring_buffer_vivo.duration_seconds() if ring_buffer_vivo else 0.0, 2),
+                        "duracion_seg": round(dur_pista_actual, 2) if es_repro else 180.0,
+                        "en_pausa": bool(eq_estado.get("t_pausa") is not None),
+                    }
+
+                    def _sync_y_poll():
+                        req_p = urllib.request.Request(
+                            f"{URL_RENDER_VIRAL}/api/reproduccion_actual",
+                            data=json.dumps(payload_sync).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        urllib.request.urlopen(req_p, timeout=4).close()
+
+                        req_g = urllib.request.Request(f"{URL_RENDER_VIRAL}/api/capturas_pendientes", method="GET")
+                        with urllib.request.urlopen(req_g, timeout=4) as resp:
+                            return json.loads(resp.read().decode("utf-8")).get("jobs", [])
+
+                    jobs = await asyncio.to_thread(_sync_y_poll)
+                    for jb in jobs or []:
+                        asyncio.create_task(asyncio.to_thread(procesar_solicitud_captura_sync, jb))
+                except Exception:
+                    pass
+
+        client.loop.create_task(background_viral_sync())
+
         def construir_teclado_reproduccion(en_pausa: bool):
             boton_play_pausa = (
                 {"text": "▶️ Reanudar", "callback_data": "panel_play"}
@@ -2771,6 +2927,10 @@ async def main() -> None:
                         {"text": "🗑️ Limpiar Cola", "callback_data": "panel_limpiarcola"},
                         {"text": "🎤 Sig. Turno", "callback_data": "panel_nextturno"},
                         {"text": "✋ Limpiar Turnos", "callback_data": "panel_limpiarturnos"},
+                    ],
+                    [
+                        {"text": "🎬 Pantalla Viral (Doble Clic)", "web_app": {"url": f"{URL_RENDER_VIRAL}/webapp/captura"}},
+                        {"text": "📸 Capturar (-2m)", "callback_data": "panel_capturar_viral"},
                     ]
                 ]
             }

@@ -978,8 +978,66 @@ def _vigilar_tarea_hoy_en_segundo_plano() -> None:
     threading.Thread(target=_run_watchdog, daemon=True).start()
 
 
+_CAPTURAS_LOCK = threading.Lock()
+_ESTADO_REPRODUCCION_VIVO = {
+    "activo": False,
+    "modo": "reproduccion",
+    "titulo": "",
+    "maestro": "",
+    "posicion_seg": 0.0,
+    "duracion_seg": 0.0,
+    "en_pausa": False,
+    "timestamp_sync": 0.0,
+}
+_COLA_CAPTURAS_VIRALES: list[dict] = []
+
+
 class HealthHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, payload: dict | list) -> None:
+        self.send_response(code)
+        self.send_header("Content-type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
     def do_GET(self):
+        if self.path.startswith("/webapp/captura"):
+            ruta_html = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_captura.html")
+            if os.path.exists(ruta_html):
+                with open(ruta_html, "rb") as fh:
+                    contenido = fh.read()
+                self.send_response(200)
+                self.send_header("Content-type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(contenido)
+            else:
+                self.send_response(404)
+                self.end_headers()
+            return
+        if self.path.startswith("/api/reproduccion_actual"):
+            parsed_q = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_q.query)
+            init_data_q = (qs.get("init_data") or [""])[0]
+            es_admin_req = False
+            if init_data_q and BOT_TOKEN:
+                try:
+                    from captura_viral import validar_init_data_telegram
+                    info_web = validar_init_data_telegram(init_data_q, BOT_TOKEN)
+                    if info_web and isinstance(info_web.get("user"), dict):
+                        uid_web = int(info_web["user"].get("id", 0))
+                        es_admin_req = uid_web in obtener_admin_ids()
+                except Exception:
+                    es_admin_req = False
+            with _CAPTURAS_LOCK:
+                snap = dict(_ESTADO_REPRODUCCION_VIVO)
+            snap["es_admin"] = es_admin_req
+            self._send_json(200, snap)
+            return
+        if self.path.startswith("/api/capturas_pendientes"):
+            with _CAPTURAS_LOCK:
+                pendientes = list(_COLA_CAPTURAS_VIRALES)
+                _COLA_CAPTURAS_VIRALES.clear()
+            self._send_json(200, {"status": "ok", "jobs": pendientes})
+            return
         if self.path == "/logs":
             self.send_response(200)
             self.send_header("Content-type", "text/plain; charset=utf-8")
@@ -1139,6 +1197,70 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "error", "message": str(e_ec)}).encode())
                 return
+        if self.path.startswith("/api/reproduccion_actual"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                with _CAPTURAS_LOCK:
+                    _ESTADO_REPRODUCCION_VIVO.update({
+                        "activo": bool(datos.get("activo", False)),
+                        "modo": str(datos.get("modo", "reproduccion")),
+                        "titulo": str(datos.get("titulo", "")),
+                        "maestro": str(datos.get("maestro", "")),
+                        "posicion_seg": float(datos.get("posicion_seg", 0.0)),
+                        "duracion_seg": float(datos.get("duracion_seg", 0.0)),
+                        "en_pausa": bool(datos.get("en_pausa", False)),
+                        "timestamp_sync": time.time(),
+                    })
+                self._send_json(200, {"status": "ok"})
+            except Exception as e_rep:
+                self._send_json(400, {"status": "error", "error": str(e_rep)})
+            return
+
+        if self.path.startswith("/api/solicitar_captura"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                init_data = str(datos.get("init_data", ""))
+                modo_req = str(datos.get("modo", "reproduccion")).strip().lower()
+                timestamp_t = float(datos.get("timestamp_t", 0.0))
+                ventana_seg = float(datos.get("ventana_seg", 120.0))
+
+                from captura_viral import validar_init_data_telegram
+                info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
+                if not info_web and os.environ.get("DEV_LOCAL_TEST") != "1":
+                    self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
+                    return
+
+                u_obj = (info_web or {}).get("user") or {}
+                uid = int(u_obj.get("id", 0) or 0)
+                uname = str(u_obj.get("first_name") or u_obj.get("username") or "Participante").strip()
+                es_admin = uid in obtener_admin_ids() if uid else False
+
+                if modo_req == "vivo" and not es_admin:
+                    self._send_json(403, {"status": "error", "error": "Solo administradores pueden capturar micrófonos en vivo."})
+                    return
+
+                job_id = f"cap_{int(time.time() * 1000)}_{uid}"
+                job = {
+                    "id": job_id,
+                    "user_id": uid,
+                    "user_name": uname,
+                    "es_admin": es_admin,
+                    "timestamp_t": timestamp_t,
+                    "ventana_seg": max(10.0, min(300.0, ventana_seg)),
+                    "modo": modo_req,
+                    "created_at": time.time(),
+                }
+                with _CAPTURAS_LOCK:
+                    _COLA_CAPTURAS_VIRALES.append(job)
+                    if len(_COLA_CAPTURAS_VIRALES) > 30:
+                        del _COLA_CAPTURAS_VIRALES[:-30]
+                self._send_json(200, {"status": "ok", "job_id": job_id})
+            except Exception as e_cap:
+                self._send_json(500, {"status": "error", "error": str(e_cap)})
+            return
+
         if self.path.startswith("/limpiar_cola"):
             try:
                 limpiar_cola_y_temporales_render()
@@ -1205,6 +1327,70 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"Bot Comandos OK")
 
     def do_POST(self):
+        if self.path.startswith("/api/reproduccion_actual"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                with _CAPTURAS_LOCK:
+                    _ESTADO_REPRODUCCION_VIVO.update({
+                        "activo": bool(datos.get("activo", False)),
+                        "modo": str(datos.get("modo", "reproduccion")),
+                        "titulo": str(datos.get("titulo", "")),
+                        "maestro": str(datos.get("maestro", "")),
+                        "posicion_seg": float(datos.get("posicion_seg", 0.0)),
+                        "duracion_seg": float(datos.get("duracion_seg", 0.0)),
+                        "en_pausa": bool(datos.get("en_pausa", False)),
+                        "timestamp_sync": time.time(),
+                    })
+                self._send_json(200, {"status": "ok"})
+            except Exception as e_rep:
+                self._send_json(400, {"status": "error", "error": str(e_rep)})
+            return
+
+        if self.path.startswith("/api/solicitar_captura"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                init_data = str(datos.get("init_data", ""))
+                modo_req = str(datos.get("modo", "reproduccion")).strip().lower()
+                timestamp_t = float(datos.get("timestamp_t", 0.0))
+                ventana_seg = float(datos.get("ventana_seg", 120.0))
+
+                from captura_viral import validar_init_data_telegram
+                info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
+                if not info_web and os.environ.get("DEV_LOCAL_TEST") != "1":
+                    self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
+                    return
+
+                u_obj = (info_web or {}).get("user") or {}
+                uid = int(u_obj.get("id", 0) or 0)
+                uname = str(u_obj.get("first_name") or u_obj.get("username") or "Participante").strip()
+                es_admin = uid in obtener_admin_ids() if uid else False
+
+                if modo_req == "vivo" and not es_admin:
+                    self._send_json(403, {"status": "error", "error": "Solo administradores pueden capturar micrófonos en vivo."})
+                    return
+
+                job_id = f"cap_{int(time.time() * 1000)}_{uid}"
+                job = {
+                    "id": job_id,
+                    "user_id": uid,
+                    "user_name": uname,
+                    "es_admin": es_admin,
+                    "timestamp_t": timestamp_t,
+                    "ventana_seg": max(10.0, min(300.0, ventana_seg)),
+                    "modo": modo_req,
+                    "created_at": time.time(),
+                }
+                with _CAPTURAS_LOCK:
+                    _COLA_CAPTURAS_VIRALES.append(job)
+                    if len(_COLA_CAPTURAS_VIRALES) > 30:
+                        del _COLA_CAPTURAS_VIRALES[:-30]
+                self._send_json(200, {"status": "ok", "job_id": job_id})
+            except Exception as e_cap:
+                self._send_json(500, {"status": "error", "error": str(e_cap)})
+            return
+
         if self.path.startswith("/limpiar_cola"):
             try:
                 limpiar_cola_y_temporales_render()
@@ -3474,6 +3660,52 @@ def escuchar_comandos() -> None:
                             pass
 
                         threading.Thread(target=procesar_programacion_yttarea, args=(vid, user_id_cb, chat_id_cb), daemon=True).start()
+                        continue
+
+                    elif cb_data == "panel_capturar_viral":
+                        user_obj_cb = update["callback_query"].get("from") or {}
+                        user_id_cb = int(user_obj_cb.get("id", 0) or 0)
+                        user_nom_cb = f"{user_obj_cb.get('first_name', '')} {user_obj_cb.get('last_name', '')}".strip() or "Participante"
+                        es_adm_cb = es_usuario_admin(user_id_cb, chat_id_cb) if user_id_cb else False
+
+                        with _CAPTURAS_LOCK:
+                            modo_actual = _ESTADO_REPRODUCCION_VIVO.get("modo", "reproduccion")
+                            activo_actual = _ESTADO_REPRODUCCION_VIVO.get("activo", False)
+                            pos_actual = float(_ESTADO_REPRODUCCION_VIVO.get("posicion_seg", 0.0))
+
+                        if modo_actual == "vivo" and not es_adm_cb:
+                            fb_txt = "🔒 Solo administradores pueden capturar micrófonos en vivo."
+                            show_al = True
+                        elif not activo_actual:
+                            fb_txt = "ℹ️ No hay reproducción activa en la sala en este momento."
+                            show_al = True
+                        else:
+                            with _CAPTURAS_LOCK:
+                                _COLA_CAPTURAS_VIRALES.append({
+                                    "id": f"cap_{int(time.time() * 1000)}_{user_id_cb}",
+                                    "user_id": user_id_cb,
+                                    "user_name": user_nom_cb,
+                                    "es_admin": es_adm_cb,
+                                    "timestamp_t": pos_actual,
+                                    "ventana_seg": 120.0,
+                                    "modo": modo_actual,
+                                    "created_at": time.time(),
+                                })
+                            fb_txt = "📸 Capturando últimos 2 minutos... se publicará en la sala en segundos."
+                            show_al = False
+
+                        try:
+                            url_ans = f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery"
+                            urllib.request.urlopen(
+                                urllib.request.Request(
+                                    url_ans,
+                                    data=json.dumps({"callback_query_id": cb_id, "text": fb_txt, "show_alert": show_al}).encode(),
+                                    headers={"Content-Type": "application/json"},
+                                ),
+                                timeout=10,
+                            )
+                        except Exception:
+                            pass
                         continue
 
                     elif cb_data.startswith("panel_"):

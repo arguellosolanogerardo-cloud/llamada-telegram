@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Momento Viral - Sala de Voz</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {
+      background: radial-gradient(circle at top, #131b3a 0%, #070a17 70%);
+      color: #f8fafc;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .pulse-ring {
+      animation: pulseGlow 2.4s infinite ease-in-out;
+    }
+    @keyframes pulseGlow {
+      0%, 100% { box-shadow: 0 0 18px rgba(57, 255, 20, 0.25); }
+      50% { box-shadow: 0 0 34px rgba(57, 255, 20, 0.55); }
+    }
+    .win-btn.active {
+      background: #22c55e;
+      color: #052e16;
+      font-weight: 700;
+      border-color: #4ade80;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-between p-4">
+
+  <!-- Encabezado -->
+  <header class="w-full max-w-xl flex items-center justify-between">
+    <div>
+      <h1 class="text-lg font-bold tracking-wide text-emerald-400">✨ CAPTURA DE MOMENTOS VIRALES</h1>
+      <p id="status-badge" class="text-xs text-slate-400">Conectando con la sala...</p>
+    </div>
+    <span id="mode-pill" class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-800 border border-slate-700 text-slate-300">
+      En espera
+    </span>
+  </header>
+
+  <!-- Escenario interactivo (Doble Clic / Doble Toque) -->
+  <main class="w-full max-w-xl my-3 flex-1 flex flex-col items-center justify-center">
+    <div id="player-stage"
+         class="relative w-full aspect-video rounded-2xl overflow-hidden border border-slate-700/80 bg-slate-950 pulse-ring cursor-pointer">
+      <canvas id="player-canvas" width="1280" height="720" class="w-full h-full block"></canvas>
+
+      <!-- Flash visual al capturar -->
+      <div id="flash-overlay" class="absolute inset-0 bg-white opacity-0 pointer-events-none transition-opacity duration-200"></div>
+
+      <!-- Indicador inferior -->
+      <div class="absolute bottom-2 inset-x-3 flex items-center justify-between text-[11px] text-slate-300/90 pointer-events-none">
+        <span class="bg-black/60 px-2.5 py-1 rounded-full backdrop-blur">
+          👆 Doble clic o doble toque para capturar
+        </span>
+        <span id="live-clock" class="bg-black/60 px-2.5 py-1 rounded-full font-mono">00:00</span>
+      </div>
+    </div>
+
+    <!-- Botón accesible alternativo por si el usuario prefiere un toque -->
+    <button id="btn-manual-capture"
+            class="mt-4 w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-slate-950 font-bold text-sm shadow-lg transition">
+      📸 Capturar Momento Ahora (o haz doble clic arriba)
+    </button>
+  </main>
+
+  <footer class="w-full max-w-xl text-center text-[11px] text-slate-500">
+    Retrocede hasta 3 minutos para capturar mensajes ocultos que ya hayan sonado.
+  </footer>
+
+  <!-- Modal de Vista Previa Retroactiva y Compartición -->
+  <div id="capture-modal" class="fixed inset-0 z-50 hidden bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-2xl p-4 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base font-bold text-white">🎬 Vista Previa del Momento</h2>
+        <button id="btn-close-modal" class="text-slate-400 hover:text-white text-xl leading-none px-2">&times;</button>
+      </div>
+
+      <div class="rounded-xl overflow-hidden border border-slate-700 bg-black">
+        <img id="preview-img" src="" alt="Captura" class="w-full aspect-video object-cover" />
+      </div>
+
+      <!-- Selector de ventana retroactiva -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between text-xs">
+          <span class="text-slate-300 font-medium">⏱️ Retroceder antes del doble clic:</span>
+          <span id="range-label" class="font-mono text-emerald-400 font-semibold">00:00 → 00:00</span>
+        </div>
+        <div class="grid grid-cols-4 gap-2">
+          <button data-sec="30" class="win-btn py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-30s</button>
+          <button data-sec="60" class="win-btn py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-1 min</button>
+          <button data-sec="120" class="win-btn active py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs">-2 min</button>
+          <button data-sec="180" class="win-btn py-2 rounded-lg border border-slate-700 bg-slate-800 text-xs text-slate-200">-3 min</button>
+        </div>
+      </div>
+
+      <p id="perm-warning" class="hidden text-xs text-amber-300 bg-amber-950/50 border border-amber-700/60 rounded-lg p-2.5">
+        🔒 La captura de micrófonos en vivo está reservada solo para administradores.
+      </p>
+
+      <p id="job-status" class="hidden text-xs text-emerald-300 bg-emerald-950/50 border border-emerald-700/60 rounded-lg p-2.5"></p>
+
+      <!-- Destinos de compartición -->
+      <div class="grid grid-cols-2 gap-2.5">
+        <button id="btn-share-room"
+                class="col-span-2 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm transition">
+          📢 Compartir Captura + Video en la Sala
+        </button>
+        <button id="btn-share-whatsapp"
+                class="py-2.5 rounded-xl bg-green-600 hover:bg-green-500 text-white font-semibold text-xs transition">
+          💬 WhatsApp
+        </button>
+        <button id="btn-share-telegram"
+                class="py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs transition">
+          ✈️ Otro Telegram
+        </button>
+        <button id="btn-save-device"
+                class="col-span-2 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition">
+          💾 Guardar Captura en Equipo
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const canvas = document.getElementById('player-canvas');
+    const ctx = canvas.getContext('2d');
+    const stage = document.getElementById('player-stage');
+    const flashEl = document.getElementById('flash-overlay');
+    const liveClock = document.getElementById('live-clock');
+    const statusBadge = document.getElementById('status-badge');
+    const modePill = document.getElementById('mode-pill');
+
+    const modal = document.getElementById('capture-modal');
+    const previewImg = document.getElementById('preview-img');
+    const rangeLabel = document.getElementById('range-label');
+    const permWarning = document.getElementById('perm-warning');
+    const jobStatus = document.getElementById('job-status');
+    const btnShareRoom = document.getElementById('btn-share-room');
+
+    let state = {
+      activo: false,
+      modo: 'reproduccion',
+      titulo: 'Esperando reproducción en la sala...',
+      maestro: '',
+      posicion_seg: 0,
+      duracion_seg: 0,
+      en_pausa: false,
+      es_admin: false,
+      timestamp_sync: Date.now() / 1000
+    };
+
+    let selectedWindowSec = 120;
+    let capturedT = 0;
+    let capturedDataUrl = '';
+    let lastTapMs = 0;
+    let animPhase = 0;
+
+    function fmtMMSS(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    }
+
+    function currentPosition() {
+      if (!state.activo || state.en_pausa) return state.posicion_seg || 0;
+      const elapsed = Math.max(0, (Date.now() / 1000) - (state.timestamp_sync || Date.now() / 1000));
+      const pos = (state.posicion_seg || 0) + elapsed;
+      return state.duracion_seg > 0 ? Math.min(pos, state.duracion_seg) : pos;
+    }
+
+    async function fetchPlaybackState() {
+      try {
+        const initData = tg ? encodeURIComponent(tg.initData || '') : '';
+        const res = await fetch(`/api/reproduccion_actual?init_data=${initData}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        state = {
+          ...state,
+          ...data,
+          timestamp_sync: Date.now() / 1000
+        };
+        if (state.activo) {
+          statusBadge.textContent = state.en_pausa ? '⏸️ En pausa' : '🟢 En curso en la sala';
+          modePill.textContent = state.modo === 'vivo' ? '🎙️ Micrófono en vivo' : '🎵 Audio del Bot';
+        } else {
+          statusBadge.textContent = 'Sin reproducción activa en este momento';
+          modePill.textContent = 'En espera';
+        }
+      } catch (e) {
+        statusBadge.textContent = 'Reconectando con la sala...';
+      }
+    }
+
+    function drawFrame() {
+      animPhase += 0.025;
+      const w = canvas.width;
+      const h = canvas.height;
+
+      // Fondo espacial suave
+      const grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0, '#0f172a');
+      grad.addColorStop(1, '#020617');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      // Ondas circulares reactivas
+      const cx = w / 2;
+      const cy = h / 2 - 40;
+      for (let i = 0; i < 3; i++) {
+        const radius = 90 + i * 38 + Math.sin(animPhase + i) * (state.activo && !state.en_pausa ? 10 : 2);
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = state.modo === 'vivo'
+          ? `rgba(56, 189, 248, ${0.28 - i * 0.07})`
+          : `rgba(57, 255, 20, ${0.28 - i * 0.07})`;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+
+      // Título y maestro
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 38px Inter, system-ui, sans-serif';
+      const titleText = (state.titulo || 'Sala de Voz Telegram').slice(0, 48);
+      ctx.fillText(titleText, cx, h - 175);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '26px Inter, system-ui, sans-serif';
+      ctx.fillText(state.maestro ? `👤 ${state.maestro.slice(0, 45)}` : 'RADIO / SALA EN VIVO', cx, h - 130);
+
+      // Barra de progreso
+      const pos = currentPosition();
+      const dur = state.duracion_seg || 0;
+      liveClock.textContent = dur > 0 ? `${fmtMMSS(pos)} / ${fmtMMSS(dur)}` : fmtMMSS(pos);
+
+      const barW = w - 200;
+      const barX = 100;
+      const barY = h - 85;
+      ctx.fillStyle = 'rgba(255,255,255,0.15)';
+      ctx.fillRect(barX, barY, barW, 10);
+
+      const pct = dur > 0 ? Math.min(1, pos / dur) : 0.5;
+      ctx.fillStyle = state.modo === 'vivo' ? '#38bdf8' : '#39ff14';
+      ctx.fillRect(barX, barY, barW * pct, 10);
+
+      requestAnimationFrame(drawFrame);
+    }
+
+    function updateRangeLabel() {
+      const start = Math.max(0, capturedT - selectedWindowSec);
+      rangeLabel.textContent = `${fmtMMSS(start)} → ${fmtMMSS(capturedT)} (-${selectedWindowSec}s)`;
+    }
+
+    function triggerCapture() {
+      flashEl.style.opacity = '0.75';
+      setTimeout(() => { flashEl.style.opacity = '0'; }, 180);
+
+      capturedT = currentPosition();
+      capturedDataUrl = canvas.toDataURL('image/png');
+      previewImg.src = capturedDataUrl;
+      updateRangeLabel();
+
+      jobStatus.classList.add('hidden');
+      const blockedLive = state.modo === 'vivo' && !state.es_admin;
+      permWarning.classList.toggle('hidden', !blockedLive);
+      btnShareRoom.disabled = blockedLive;
+      btnShareRoom.classList.toggle('opacity-50', blockedLive);
+
+      modal.classList.remove('hidden');
+    }
+
+    stage.addEventListener('dblclick', triggerCapture);
+    stage.addEventListener('touchend', (e) => {
+      const now = Date.now();
+      if (now - lastTapMs < 350) {
+        e.preventDefault();
+        triggerCapture();
+        lastTapMs = 0;
+      } else {
+        lastTapMs = now;
+      }
+    });
+    document.getElementById('btn-manual-capture').addEventListener('click', triggerCapture);
+
+    document.getElementById('btn-close-modal').addEventListener('click', () => {
+      modal.classList.add('hidden');
+    });
+
+    document.querySelectorAll('.win-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.win-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        selectedWindowSec = parseInt(btn.dataset.sec, 10) || 120;
+        updateRangeLabel();
+      });
+    });
+
+    document.getElementById('btn-save-device').addEventListener('click', () => {
+      if (!capturedDataUrl) return;
+      const a = document.createElement('a');
+      a.href = capturedDataUrl;
+      a.download = `momento_${fmtMMSS(capturedT).replace(':', '-')}.png`;
+      a.click();
+    });
+
+    document.getElementById('btn-share-whatsapp').addEventListener('click', async () => {
+      const start = Math.max(0, capturedT - selectedWindowSec);
+      const text = `✨ Momento viral: "${state.titulo}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})`;
+      if (navigator.share && capturedDataUrl) {
+        try {
+          const blob = await (await fetch(capturedDataUrl)).blob();
+          const file = new File([blob], 'momento_viral.png', { type: 'image/png' });
+          await navigator.share({ title: 'Momento Viral', text, files: [file] });
+          return;
+        } catch (_) {}
+      }
+      window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+    });
+
+    document.getElementById('btn-share-telegram').addEventListener('click', () => {
+      const start = Math.max(0, capturedT - selectedWindowSec);
+      const text = `✨ Momento viral: "${state.titulo}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})`;
+      if (tg && tg.switchInlineQuery) {
+        tg.switchInlineQuery(text, ['users', 'groups', 'channels']);
+      } else {
+        window.open(`https://t.me/share/url?url=${encodeURIComponent(window.location.href)}&text=${encodeURIComponent(text)}`, '_blank');
+      }
+    });
+
+    btnShareRoom.addEventListener('click', async () => {
+      btnShareRoom.disabled = true;
+      jobStatus.classList.remove('hidden');
+      jobStatus.textContent = '⏳ Enviando solicitud a la sala para recortar captura y video...';
+
+      try {
+        const res = await fetch('/api/solicitar_captura', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            init_data: tg ? tg.initData : '',
+            timestamp_t: capturedT,
+            ventana_seg: selectedWindowSec,
+            modo: state.modo || 'reproduccion'
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          jobStatus.textContent = `❌ ${data.error || 'No se pudo procesar la solicitud.'}`;
+          btnShareRoom.disabled = false;
+          return;
+        }
+        jobStatus.textContent = '✅ Solicitud recibida. La sala publicará la captura y el clip MP4 en segundos.';
+        if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
+      } catch (e) {
+        jobStatus.textContent = '❌ Error de red al contactar con el servidor.';
+      } finally {
+        btnShareRoom.disabled = false;
+      }
+    });
+
+    fetchPlaybackState();
+    setInterval(fetchPlaybackState, 2500);
+    requestAnimationFrame(drawFrame);
+  </script>
+</body>
+</html>
