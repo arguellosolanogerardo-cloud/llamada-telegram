@@ -941,6 +941,18 @@ def _vigilar_tarea_hoy_en_segundo_plano() -> None:
             if obtener_conteo_publicaciones_hoy(fecha_iso) > 0:
                 return
 
+            # Verificar también en GitHub (meta_hoy.json) por si Render se reinició y perdió el contador local
+            try:
+                url_meta_gh = f"{URL_RAW_GITHUB}/meta_hoy.json?t={int(time.time())}"
+                req_meta = urllib.request.Request(url_meta_gh, headers={"User-Agent": "BotComandosWatchdog"})
+                with urllib.request.urlopen(req_meta, timeout=5) as r_meta:
+                    meta_gh = json.loads(r_meta.read().decode("utf-8"))
+                if isinstance(meta_gh, dict) and meta_gh.get("fecha") == fecha_iso:
+                    log_debug("✅ [Vigilante] Tarea de hoy ya confirmada en GitHub; omitiendo catch-up.")
+                    return
+            except Exception:
+                pass
+
             # 1. Ventana de auto-recuperación (03:10 AM - 11:59 AM Colombia)
             if (ahora_c.hour == 3 and ahora_c.minute >= 10) or (4 <= ahora_c.hour < 12):
                 log_debug("⏰ [Vigilante] Tarea de hoy aún no publicada; intentando catch-up automático...")
