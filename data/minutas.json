@@ -3949,5 +3949,31 @@
       "es_adicional": false,
       "es_mario": false
     }
+  },
+  "2026-12-04": {
+    "fecha": "2026-12-04",
+    "duracion_minutos": 1,
+    "asistentes_count": 2,
+    "oradores": [
+      "GERARDO Argüello 3",
+      "Father Gerardo Perez"
+    ],
+    "resumen": "📌 **RESUMEN EJECUTIVO:**\nReunión diaria comunitaria realizada el **2026-12-04** con una duración de **1 minutos** y un total de **2 participantes conectados**. La sesión contó con apertura puntual, espacio de bienvenida, la reproducción de la meditación diaria a las 8:32 PM y la ronda posterior de preguntas y compartir entre los miembros.\n\n🗣️ **INTERVENCIONES Y APORTES POR PARTICIPANTE:**\n• **GERARDO Argüello 3:** Participó activamente en la llamada compartiendo su voz y reflexiones con el grupo.\n• **Father Gerardo Perez:** Participó activamente en la llamada compartiendo su voz y reflexiones con el grupo.\n\n🌟 **CONCLUSIÓN GENERAL DEL DÍA:**\nJornada muy enriquecedora con excelente permanencia y armonía. ¡Gracias a todos los que hicieron posible este espacio!",
+    "ruta_pdf": "data/actas/acta_2026-12-04.pdf",
+    "info_catalogo": {
+      "numero": 1106,
+      "tipo": "MENSAJE",
+      "subtipo": "Mensaje Previo a Meditación",
+      "titulo": "Mensaje 1106 Antes y después de la meditación. (Asociado a la Meditación 1106)",
+      "fecha_original": "11/09/20",
+      "fecha": "11/09/20",
+      "maestro": "Alan",
+      "detectado_como": "MENSAJE",
+      "fecha_tarea_admin": "04/12/2026",
+      "fecha_iso": "2026-12-04",
+      "es_oficial_3am": true,
+      "es_adicional": false,
+      "es_mario": false
+    }
   }
 }

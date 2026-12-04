@@ -345,5 +345,13 @@
     "titulo": "Mensaje 1099 Antes y después de la meditación. (Asociado a la Meditación 1099)",
     "indice": 19,
     "fecha_iso": "2026-11-27"
+  },
+  {
+    "fecha": "2026-12-04 13:43:15",
+    "tipo": "MENSAJE",
+    "numero": 1106,
+    "titulo": "Mensaje 1106 Antes y después de la meditación. (Asociado a la Meditación 1106)",
+    "indice": 26,
+    "fecha_iso": "2026-12-04"
   }
 ]
