@@ -2872,6 +2872,8 @@ async def main() -> None:
                     payload_sync = {
                         "activo": True if (es_repro or (ring_buffer_vivo and ring_buffer_vivo.duration_seconds() >= 2.0)) else False,
                         "modo": "reproduccion" if es_repro else "vivo",
+                        "numero": str(info_obj.get("numero") or ""),
+                        "tipo": str(info_obj.get("tipo") or "MEDITACION"),
                         "titulo": str(info_obj.get("titulo") or (pista_obj or {}).get("titulo") or "Micrófono en Vivo en Sala"),
                         "maestro": str(info_obj.get("maestro") or ("" if es_repro else "Sala en Directo")),
                         "posicion_seg": round(posicion_actual(), 2) if es_repro else round(ring_buffer_vivo.duration_seconds() if ring_buffer_vivo else 0.0, 2),

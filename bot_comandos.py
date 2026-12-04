@@ -1044,6 +1044,50 @@ class HealthHandler(BaseHTTPRequestHandler):
             snap["es_admin"] = es_admin_req
             self._send_json(200, snap)
             return
+        if self.path.startswith("/api/frame_captura.jpg"):
+            try:
+                parsed_q = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed_q.query)
+                with _CAPTURAS_LOCK:
+                    snap = dict(_ESTADO_REPRODUCCION_VIVO)
+                pos_q = float((qs.get("pos") or [snap.get("posicion_seg", 0.0)])[0])
+                dur_q = float(snap.get("duracion_seg", 0.0) or 0.0)
+                num_q = str(snap.get("numero", "") or "")
+                tit_q = str(snap.get("titulo", "") or "Sala de Voz Telegram")
+                mae_q = str(snap.get("maestro", "") or "")
+                tipo_q = str(snap.get("tipo", "") or "MEDITACION")
+                if not num_q:
+                    import re
+                    m_num = re.search(r"#?(\d{3,5})", tit_q)
+                    if m_num:
+                        num_q = m_num.group(1)
+                if "MENSAJE" in tit_q.upper():
+                    tipo_q = "MENSAJE"
+                from astronomia_luna import generar_caratula_meditacion_luna
+                tmp_jpg = os.path.join("/tmp", f"frame_captura_{os.getpid()}.jpg")
+                res_jpg = generar_caratula_meditacion_luna(
+                    numero=num_q,
+                    titulo=tit_q,
+                    maestro=mae_q,
+                    duracion_seg=dur_q,
+                    progreso_seg=pos_q,
+                    ruta_salida=tmp_jpg,
+                    tipo=tipo_q,
+                )
+                if res_jpg and os.path.exists(res_jpg):
+                    with open(res_jpg, "rb") as f_img:
+                        img_bytes = f_img.read()
+                    self.send_response(200)
+                    self.send_header("Content-type", "image/jpeg")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                    return
+            except Exception as e_frm:
+                print("Error generando frame_captura:", e_frm)
+            self.send_response(404)
+            self.end_headers()
+            return
         if self.path.startswith("/api/capturas_pendientes"):
             with _CAPTURAS_LOCK:
                 pendientes = list(_COLA_CAPTURAS_VIRALES)
@@ -1216,6 +1260,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     _ESTADO_REPRODUCCION_VIVO.update({
                         "activo": bool(datos.get("activo", False)),
                         "modo": str(datos.get("modo", "reproduccion")),
+                        "numero": str(datos.get("numero", "")),
+                        "tipo": str(datos.get("tipo", "MEDITACION")),
                         "titulo": str(datos.get("titulo", "")),
                         "maestro": str(datos.get("maestro", "")),
                         "posicion_seg": float(datos.get("posicion_seg", 0.0)),
@@ -1347,6 +1393,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     _ESTADO_REPRODUCCION_VIVO.update({
                         "activo": bool(datos.get("activo", False)),
                         "modo": str(datos.get("modo", "reproduccion")),
+                        "numero": str(datos.get("numero", "")),
+                        "tipo": str(datos.get("tipo", "MEDITACION")),
                         "titulo": str(datos.get("titulo", "")),
                         "maestro": str(datos.get("maestro", "")),
                         "posicion_seg": float(datos.get("posicion_seg", 0.0)),

@@ -295,6 +295,24 @@
       previewImg.src = capturedDataUrl;
       updateRangeLabel();
 
+      if (state.activo) {
+        const frameUrl = `/api/frame_captura.jpg?pos=${capturedT.toFixed(1)}&t=${Date.now()}`;
+        fetch(frameUrl)
+          .then(r => r.ok ? r.blob() : null)
+          .then(blob => {
+            if (!blob) return;
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              if (reader.result) {
+                capturedDataUrl = reader.result;
+                previewImg.src = capturedDataUrl;
+              }
+            };
+            reader.readAsDataURL(blob);
+          })
+          .catch(() => {});
+      }
+
       jobStatus.classList.add('hidden');
       const blockedLive = state.modo === 'vivo' && !state.es_admin;
       permWarning.classList.toggle('hidden', !blockedLive);
