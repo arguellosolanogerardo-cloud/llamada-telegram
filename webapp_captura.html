@@ -228,15 +228,27 @@
         ctx.stroke();
       }
 
-      // Título y maestro
+      // Título y maestro (soporta hasta 2 líneas sin cortar palabras)
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 38px Inter, system-ui, sans-serif';
-      const titleText = (state.titulo || 'Sala de Voz Telegram').slice(0, 48);
-      ctx.fillText(titleText, cx, h - 175);
+      const rawTitle = state.titulo || 'Sala de Voz Telegram';
+      if (rawTitle.length > 46) {
+        ctx.font = 'bold 30px Inter, system-ui, sans-serif';
+        const words = rawTitle.split(' ');
+        let l1 = '', l2 = '';
+        for (const wd of words) {
+          if ((l1 + ' ' + wd).trim().length <= 46) l1 = (l1 + ' ' + wd).trim();
+          else l2 = (l2 + ' ' + wd).trim();
+        }
+        ctx.fillText(l1, cx, h - 205);
+        if (l2) ctx.fillText(l2.slice(0, 50), cx, h - 168);
+      } else {
+        ctx.font = 'bold 36px Inter, system-ui, sans-serif';
+        ctx.fillText(rawTitle, cx, h - 180);
+      }
 
       ctx.fillStyle = '#94a3b8';
-      ctx.font = '26px Inter, system-ui, sans-serif';
+      ctx.font = '24px Inter, system-ui, sans-serif';
       ctx.fillText(state.maestro ? `👤 ${state.maestro.slice(0, 45)}` : 'RADIO / SALA EN VIVO', cx, h - 130);
 
       // Barra de progreso
@@ -246,13 +258,25 @@
 
       const barW = w - 200;
       const barX = 100;
-      const barY = h - 85;
+      const barY = h - 92;
       ctx.fillStyle = 'rgba(255,255,255,0.15)';
       ctx.fillRect(barX, barY, barW, 10);
 
       const pct = dur > 0 ? Math.min(1, pos / dur) : 0.5;
       ctx.fillStyle = state.modo === 'vivo' ? '#38bdf8' : '#39ff14';
       ctx.fillRect(barX, barY, barW * pct, 10);
+
+      // Indicadores numéricos de minuto exacto y duración sobre el canvas
+      ctx.font = 'bold 26px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(`▶ ${fmtMMSS(pos)}`, barX, barY + 42);
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = state.modo === 'vivo' ? '#38bdf8' : '#39ff14';
+      const rightTxt = dur > 0 ? `${fmtMMSS(dur)} (${Math.round(pct * 100)}%)` : 'EN VIVO';
+      ctx.fillText(rightTxt, barX + barW, barY + 42);
+      ctx.textAlign = 'center';
 
       requestAnimationFrame(drawFrame);
     }
