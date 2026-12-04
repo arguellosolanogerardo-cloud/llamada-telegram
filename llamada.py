@@ -2833,7 +2833,7 @@ async def main() -> None:
 
                 rango_str = f"{formatear_mm_ss(t_ini)} → {formatear_mm_ss(t_fin)}"
                 caption = (
-                    f"✨ Momento Viral Capturado\n"
+                    f"✨ Mensaje Especial Detectado\n"
                     f"🎵 {titulo_j}\n"
                     f"⏱️ Tramo: {rango_str}\n"
                     f"📸 Capturado por: {uname_j}"

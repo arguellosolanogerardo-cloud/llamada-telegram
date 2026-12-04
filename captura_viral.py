@@ -269,7 +269,7 @@ def generar_captura_momento(
     f_titulo = _cargar_fuente(34, bold=True)
     f_sub = _cargar_fuente(24, bold=False)
 
-    etiqueta = "🎙️ MOMENTO EN VIVO" if modo == "vivo" else "✨ MOMENTO VIRAL CAPTURADO"
+    etiqueta = "🎙️ MOMENTO EN VIVO" if modo == "vivo" else "MENSAJE ESPECIAL DETECTADO"
     rango_txt = f"⏱️ {formatear_mm_ss(t_inicio)} → {formatear_mm_ss(t_fin)}"
     draw.text((40, 540), etiqueta, font=f_badge, fill=(57, 255, 20, 255))
     draw.text((960, 540), rango_txt, font=f_badge, fill=(255, 230, 120, 255))
