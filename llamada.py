@@ -2771,13 +2771,12 @@ async def main() -> None:
         URL_RENDER_VIRAL = os.environ.get("URL_RENDER_BOT", "https://bot-meditaciones.onrender.com").rstrip("/")
 
         def procesar_solicitud_captura_sync(job: dict) -> None:
-            if ring_buffer_vivo is None:
-                return
             modo_j = str(job.get("modo", "reproduccion")).strip().lower()
             uid_j = int(job.get("user_id", 0) or 0)
             uname_j = str(job.get("user_name") or "Participante").strip()
             es_adm_j = bool(job.get("es_admin")) or (uid_j in admin_ids)
             if modo_j == "vivo" and not es_adm_j:
+                print(f"Captura vivo rechazada para uid={uid_j} (no admin)")
                 return
 
             ventana_j = float(job.get("ventana_seg", 120.0) or 120.0)
@@ -2800,7 +2799,7 @@ async def main() -> None:
                     t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
                     ruta_src_audio = ruta_activa_audio
                     ruta_src_video = ruta_caratula_actual if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual)) else None
-                elif modo_j == "vivo" and ring_buffer_vivo.duration_seconds() >= 2.0:
+                elif modo_j == "vivo" and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:
                     ruta_wav_tmp = os.path.join(carp_tmp, f"vivo_{ts_id}.wav")
                     dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=ventana_j)
                     if dur_exp <= 1.0:
@@ -2897,6 +2896,8 @@ async def main() -> None:
                     }
 
                     def _sync_y_poll():
+                        if not payload_sync["activo"]:
+                            return []
                         req_p = urllib.request.Request(
                             f"{URL_RENDER_VIRAL}/api/reproduccion_actual",
                             data=json.dumps(payload_sync).encode("utf-8"),
