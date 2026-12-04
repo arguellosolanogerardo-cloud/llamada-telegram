@@ -6517,19 +6517,8 @@ async def main() -> None:
         lineas_pub.append("💡 Comandos disponibles: `/puntos` | `/ranking` | `/reglas` | `/meditacion`")
         lineas_pub.append("¡Gracias a todos por participar! Nos vemos mañana a las 7:56 PM.")
 
-        # Generar imagen gráfica profesional del podio de puntualidad (Top 9)
-        # OMITIDO DEL GRUPO: Ahora se envía exclusivamente a Mensajes Guardados del Dueño
+        # Podio de puntualidad / gamificación desactivado por preferencia del dueño
         ruta_img_podio = None
-        try:
-            ruta_img_podio = generar_imagen_podio(
-                fecha_str=inicio_llamada.strftime("%d/%m/%Y"),
-                duracion_min=duracion_reunion_minutos,
-                total_personas=len(participantes),
-                hubo_meditacion=meditacion_activa_hoy,
-                top_puntuales=podio_puntuales,
-            )
-        except Exception as e:
-            print("Nota generando imagen del podio:", e)
 
         # Reporte de asistencia y puntos omitido del grupo público
         reporte_publico = "\n".join(lineas_pub)
@@ -6665,43 +6654,10 @@ async def main() -> None:
         else:
             print("Grabación cancelada durante la sesión; no se procesará audio.")
 
-        ruta_transcripcion_txt = os.path.join(CARPETA_ASISTENCIAS, f"transcripcion_{fecha_hoy}.txt")
-        resumen_ia = generar_resumen_ia(
-            ruta_audio=audio_para_ia,
-            oradores=oradores_sesion,
-            fecha=fecha_hoy,
-            duracion_minutos=duracion_reunion_minutos,
-            total_asistentes=len(participantes),
-            info_catalogo=info_catalogo_hoy,
-            ruta_transcripcion_salida=ruta_transcripcion_txt,
-        )
-        if grabacion_cancelada:
-            resumen_ia = "🛑 *La grabación de audio fue cancelada por la administración durante la sesión. Este informe se generó con base en los datos de participación sin almacenamiento de audio.*\n\n" + resumen_ia
-
-        # Minuta Oficial omitida del grupo público (se envía únicamente en el Acta PDF a Mensajes Guardados)
-
-        # Generar Acta Oficial en PDF
-        ruta_acta_pdf = generar_acta_pdf(
-            fecha=fecha_hoy,
-            inicio_str=inicio_llamada.strftime("%I:%M %p"),
-            fin_str=fin_llamada.strftime("%I:%M %p"),
-            duracion_minutos=duracion_reunion_minutos,
-            asistentes=asistentes_validos,
-            resumen_ia=resumen_ia,
-            info_catalogo=info_catalogo_hoy,
-            total_participantes=len(participantes),
-        )
-
-        # Guardar en base histórica de minutas para búsquedas posteriores
-        guardar_minuta(
-            fecha=fecha_hoy,
-            duracion_minutos=duracion_reunion_minutos,
-            asistentes_count=len(participantes),
-            oradores=oradores_sesion,
-            resumen_texto=resumen_ia,
-            ruta_pdf=ruta_acta_pdf,
-            info_catalogo=info_catalogo_hoy,
-        )
+        # Transcripción IA, acta PDF y minuta desactivadas por preferencia del dueño
+        ruta_transcripcion_txt = ""
+        resumen_ia = ""
+        ruta_acta_pdf = ""
 
         # Registrar reproducción oficial en log histórico y sincronizar estado (usando la Pista #1 oficial antes de vaciar la cola)
         try:
@@ -6776,35 +6732,12 @@ async def main() -> None:
             except Exception as e:
                 print(f"Error enviando reporte privado al dueño ({target_dueno}):", e)
             try:
-                if ruta_img_podio and os.path.exists(ruta_img_podio):
-                    await client.send_file(
-                        target_dueno,
-                        ruta_img_podio,
-                        caption=f"🏆 **PODIO OFICIAL DE PUNTUALIDAD — LLAMADA {inicio_llamada.strftime('%d/%m/%Y')}** 🏆",
-                    )
                 if os.path.exists(ruta_csv):
                     await client.send_file(
                         target_dueno,
                         ruta_csv,
-                        caption=f"📊 Archivo de Asistencia y Puntos - {fecha_hoy}",
+                        caption=f"📊 Lista de Asistencia - {fecha_hoy}",
                     )
-                if os.path.exists(ruta_acta_pdf):
-                    caption_acta = f"📄 **Acta Oficial de la Reunión (PDF) - {fecha_hoy}**\nIncluye lista de asistencia y resumen."
-                    if info_catalogo_hoy:
-                        caption_acta += f"\n🧘 {info_catalogo_hoy['tipo']} #{info_catalogo_hoy['numero']}: «{info_catalogo_hoy['titulo']}» ({info_catalogo_hoy['maestro']})"
-                    await client.send_file(
-                        target_dueno,
-                        ruta_acta_pdf,
-                        caption=caption_acta,
-                    )
-                # Enviar transcripción completa en texto generada por IA
-                if os.path.exists(ruta_transcripcion_txt) and os.path.getsize(ruta_transcripcion_txt) > 0:
-                    await client.send_file(
-                        target_dueno,
-                        ruta_transcripcion_txt,
-                        caption=f"📝 **Transcripción Oficial de la Reunión (Texto) - {fecha_hoy}**\nRegistro de intervenciones generado con IA.",
-                    )
-                    print(f"Transcripción de texto enviada al dueño ({target_dueno}).")
                 # Enviar grabación de audio de la sesión (excluyendo meditación) exclusivamente al dueño
                 if audio_para_ia and os.path.exists(audio_para_ia) and os.path.getsize(audio_para_ia) > 1000 and not grabacion_cancelada:
                     await client.send_file(
@@ -6820,24 +6753,7 @@ async def main() -> None:
                         f"🔍 Diagnóstico: {grabador['frames']} bloques recibidos ({grabador['bytes'] // 1024} KB)."
                     )
                     await client.send_message(target_dueno, msg_diag_audio)
-                # Enviar también el audio de la meditación oficial del día si estuvo disponible
-                if ruta_meditacion and os.path.exists(ruta_meditacion) and os.path.getsize(ruta_meditacion) > 1000:
-                    cap_med = f"🧘 **Audio de la Meditación del Día — {fecha_hoy}**"
-                    if info_catalogo_hoy:
-                        cap_med += f"\n«{info_catalogo_hoy.get('titulo', '')}» ({info_catalogo_hoy.get('maestro', '')})"
-                    await client.send_file(
-                        target_dueno,
-                        ruta_meditacion,
-                        caption=cap_med,
-                    )
-                    print(f"Audio de meditación enviado al dueño ({target_dueno}).")
-                if os.path.exists(RUTA_PUNTOS):
-                    await client.send_file(
-                        target_dueno,
-                        RUTA_PUNTOS,
-                        caption=f"💾 Respaldo de puntos - {fecha_hoy}",
-                    )
-                print(f"Podio, CSV, Acta PDF, transcripción, grabaciones y respaldo de puntos enviados al dueño ({target_dueno}).")
+                print(f"Lista de asistencia y grabación de audio enviadas al dueño ({target_dueno}).")
             except Exception as e:
                 print(f"Error enviando archivos al dueño ({target_dueno}):", e)
 
