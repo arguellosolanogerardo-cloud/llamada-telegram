@@ -2890,12 +2890,32 @@ async def main() -> None:
                             pass
 
         async def background_viral_sync():
+            ultimo_audio_subido = ""
             while True:
                 await asyncio.sleep(2.0)
                 try:
                     pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
                     info_obj = (pista_obj or {}).get("info") or {}
                     es_repro = bool(reproduciendo_meditacion and ruta_activa_audio and os.path.exists(ruta_activa_audio))
+                    if es_repro and ruta_activa_audio != ultimo_audio_subido:
+                        ultimo_audio_subido = ruta_activa_audio
+                        ruta_subir_preview = ruta_activa_audio
+                        def _subir_preview_bg(r_aud: str):
+                            try:
+                                if os.path.getsize(r_aud) <= 75 * 1024 * 1024:
+                                    with open(r_aud, "rb") as f_ap:
+                                        aud_bytes = f_ap.read()
+                                    req_ap = urllib.request.Request(
+                                        f"{URL_RENDER_VIRAL}/api/subir_audio_preview",
+                                        data=aud_bytes,
+                                        headers={"Content-Type": "audio/mpeg"},
+                                        method="POST",
+                                    )
+                                    urllib.request.urlopen(req_ap, timeout=45).close()
+                            except Exception as e_ap:
+                                print("Nota subiendo audio preview a Render:", e_ap)
+                        asyncio.create_task(asyncio.to_thread(_subir_preview_bg, ruta_subir_preview))
+
                     payload_sync = {
                         "activo": True if (es_repro or (ring_buffer_vivo and ring_buffer_vivo.duration_seconds() >= 2.0)) else False,
                         "modo": "reproduccion" if es_repro else "vivo",
@@ -2911,20 +2931,27 @@ async def main() -> None:
                     def _sync_y_poll():
                         if not payload_sync["activo"]:
                             return []
-                        req_p = urllib.request.Request(
-                            f"{URL_RENDER_VIRAL}/api/reproduccion_actual",
-                            data=json.dumps(payload_sync).encode("utf-8"),
-                            headers={"Content-Type": "application/json"},
-                            method="POST",
-                        )
-                        urllib.request.urlopen(req_p, timeout=4).close()
+                        try:
+                            req_p = urllib.request.Request(
+                                f"{URL_RENDER_VIRAL}/api/reproduccion_actual",
+                                data=json.dumps(payload_sync).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            urllib.request.urlopen(req_p, timeout=8).close()
+                        except Exception:
+                            pass
 
-                        req_g = urllib.request.Request(f"{URL_RENDER_VIRAL}/api/capturas_pendientes", method="GET")
-                        with urllib.request.urlopen(req_g, timeout=4) as resp:
-                            return json.loads(resp.read().decode("utf-8")).get("jobs", [])
+                        try:
+                            req_g = urllib.request.Request(f"{URL_RENDER_VIRAL}/api/capturas_pendientes", method="GET")
+                            with urllib.request.urlopen(req_g, timeout=8) as resp:
+                                return json.loads(resp.read().decode("utf-8")).get("jobs", [])
+                        except Exception:
+                            return []
 
                     jobs = await asyncio.to_thread(_sync_y_poll)
                     for jb in jobs or []:
+                        print(f"🎬 Procesando captura recibida: {jb.get('id')} ({jb.get('modo')})")
                         asyncio.create_task(asyncio.to_thread(procesar_solicitud_captura_sync, jb))
                 except Exception:
                     pass

@@ -107,7 +107,8 @@
         <!-- Barra de tiempo con corchetes deslizables -->
         <div id="trim-track" class="relative h-11 bg-slate-950 border border-slate-700 rounded-xl select-none touch-none overflow-hidden px-3 flex items-center">
           <div class="w-full h-2 bg-slate-800 rounded-full relative">
-            <div id="trim-selection" class="absolute top-0 bottom-0 bg-emerald-500/80 rounded-full"></div>
+            <div id="trim-selection" class="absolute top-0 bottom-0 bg-red-500/85 rounded-full"></div>
+            <div id="trim-playhead" class="hidden absolute -top-2 -bottom-2 w-0.5 bg-white shadow"></div>
           </div>
           <!-- Corchete Inicio [ -->
           <div id="handle-start" role="slider" aria-label="Inicio del clip"
@@ -136,6 +137,13 @@
             <button id="btn-end-plus" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200">+1s</button>
           </div>
         </div>
+
+        <!-- Botón Play para escuchar el tramo dentro de los corchetes -->
+        <audio id="clip-audio-player" preload="none"></audio>
+        <button id="btn-play-clip" type="button"
+                class="w-full py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition flex items-center justify-center gap-2">
+          ▶ Escuchar Clip (00:00 → 00:00)
+        </button>
 
         <!-- Atajos rápidos -->
         <div class="grid grid-cols-4 gap-2">
@@ -319,6 +327,16 @@
       ctx.fillStyle = state.modo === 'vivo' ? '#38bdf8' : '#39ff14';
       ctx.fillRect(barX, barY, barW * pct, 10);
 
+      // Franja roja del clip seleccionado/capturado en la barra principal
+      if (hasActiveSelection && dur > 0 && trimEnd > trimStart) {
+        const r1 = Math.max(0, Math.min(1, trimStart / dur));
+        const r2 = Math.max(0, Math.min(1, trimEnd / dur));
+        const rx = barX + barW * r1;
+        const rw = Math.max(4, barW * (r2 - r1));
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(rx, barY - 2, rw, 14);
+      }
+
       // Indicadores numéricos de minuto exacto y duración sobre el canvas
       ctx.font = 'bold 26px Inter, system-ui, sans-serif';
       ctx.textAlign = 'left';
@@ -340,13 +358,32 @@
     const handleEnd = document.getElementById('handle-end');
     const lblStartTime = document.getElementById('lbl-start-time');
     const lblEndTime = document.getElementById('lbl-end-time');
+    const trimPlayhead = document.getElementById('trim-playhead');
+    const clipAudioPlayer = document.getElementById('clip-audio-player');
+    const btnPlayClip = document.getElementById('btn-play-clip');
 
     let trimBoundMin = 0;
     let trimBoundMax = 180;
     let trimStart = 0;
     let trimEnd = 120;
+    let hasActiveSelection = false;
+    let isPlayingClip = false;
     const MIN_CLIP_SEC = 5;
     const MAX_CLIP_SEC = 300;
+
+    function updatePlayBtnLabel() {
+      if (!btnPlayClip) return;
+      btnPlayClip.textContent = isPlayingClip
+        ? `⏸ Pausar Clip (${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)})`
+        : `▶ Escuchar Clip (${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)})`;
+    }
+
+    function stopClipPlayback() {
+      if (clipAudioPlayer && !clipAudioPlayer.paused) clipAudioPlayer.pause();
+      isPlayingClip = false;
+      if (trimPlayhead) trimPlayhead.classList.add('hidden');
+      updatePlayBtnLabel();
+    }
 
     function renderTrimmer() {
       const span = Math.max(1, trimBoundMax - trimBoundMin);
@@ -360,6 +397,7 @@
       rangeLabel.textContent = `${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)} (${durClip}s)`;
       lblStartTime.textContent = fmtMMSS(trimStart);
       lblEndTime.textContent = fmtMMSS(trimEnd);
+      updatePlayBtnLabel();
     }
 
     function applyPresetWindow(winSec) {
@@ -439,7 +477,8 @@
     function loadMoonFrame(posSeg, customTitle) {
       if (!state.activo) return;
       const qTit = customTitle ? `&titulo=${encodeURIComponent(customTitle)}` : '';
-      const frameUrl = `/api/frame_captura.jpg?pos=${posSeg.toFixed(1)}${qTit}&t=${Date.now()}`;
+      const qClip = `&clip_ini=${trimStart.toFixed(1)}&clip_fin=${trimEnd.toFixed(1)}`;
+      const frameUrl = `/api/frame_captura.jpg?pos=${posSeg.toFixed(1)}${qTit}${qClip}&t=${Date.now()}`;
       fetch(frameUrl)
         .then(r => r.ok ? r.blob() : null)
         .then(blob => {
@@ -469,16 +508,16 @@
       setTimeout(() => { flashEl.style.opacity = '0'; }, 180);
 
       capturedT = currentPosition();
-      const durMax = state.duracion_seg > 0 ? state.duracion_seg : Math.max(180, capturedT + 30);
-      trimBoundMin = Math.max(0, Math.floor(capturedT - 300));
-      trimBoundMax = Math.min(Math.ceil(durMax), Math.ceil(capturedT + 30));
-      if (trimBoundMax - trimBoundMin < MIN_CLIP_SEC) {
-        trimBoundMin = 0;
-        trimBoundMax = Math.max(MIN_CLIP_SEC, Math.ceil(durMax));
-      }
+      const durMax = state.duracion_seg > 0 ? Math.ceil(state.duracion_seg) : Math.max(180, Math.ceil(capturedT + 30));
+      trimBoundMin = 0;
+      trimBoundMax = Math.max(MIN_CLIP_SEC, durMax);
+      hasActiveSelection = true;
+      stopClipPlayback();
       capturedDataUrl = canvas.toDataURL('image/png');
       previewImg.src = capturedDataUrl;
-      if (customTitleInput) customTitleInput.value = state.titulo || '';
+      if (customTitleInput) {
+        customTitleInput.value = (state.activo && state.titulo && !state.titulo.includes('Esperando')) ? state.titulo : '';
+      }
       resetClipDownloadBtn();
       applyPresetWindow(selectedWindowSec);
       loadMoonFrame(trimEnd, getActiveTitle());
@@ -512,8 +551,44 @@
     document.getElementById('btn-manual-capture').addEventListener('click', triggerCapture);
 
     document.getElementById('btn-close-modal').addEventListener('click', () => {
+      stopClipPlayback();
       modal.classList.add('hidden');
     });
+
+    if (btnPlayClip && clipAudioPlayer) {
+      btnPlayClip.addEventListener('click', async () => {
+        if (isPlayingClip) {
+          stopClipPlayback();
+          return;
+        }
+        try {
+          if (!clipAudioPlayer.src || !clipAudioPlayer.src.includes('/api/audio_preview.mp3')) {
+            clipAudioPlayer.src = `/api/audio_preview.mp3?t=${Date.now()}`;
+          }
+          clipAudioPlayer.currentTime = trimStart;
+          await clipAudioPlayer.play();
+          isPlayingClip = true;
+          if (trimPlayhead) trimPlayhead.classList.remove('hidden');
+          updatePlayBtnLabel();
+        } catch (err) {
+          jobStatus.classList.remove('hidden');
+          jobStatus.textContent = '⏳ El audio de preescucha aún se está cargando en el servidor; intenta en unos segundos.';
+        }
+      });
+
+      clipAudioPlayer.addEventListener('timeupdate', () => {
+        if (!isPlayingClip) return;
+        const cur = clipAudioPlayer.currentTime;
+        const span = Math.max(1, trimBoundMax - trimBoundMin);
+        const pCur = Math.max(0, Math.min(100, ((cur - trimBoundMin) / span) * 100));
+        if (trimPlayhead) trimPlayhead.style.left = `${pCur}%`;
+        if (cur >= trimEnd) {
+          stopClipPlayback();
+        }
+      });
+
+      clipAudioPlayer.addEventListener('ended', stopClipPlayback);
+    }
 
     document.querySelectorAll('.win-btn').forEach((btn) => {
       btn.addEventListener('click', () => {

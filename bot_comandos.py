@@ -1065,6 +1065,10 @@ class HealthHandler(BaseHTTPRequestHandler):
                 if "MENSAJE" in tit_q.upper():
                     tipo_q = "MENSAJE"
                 from astronomia_luna import generar_caratula_meditacion_luna
+                clip_ini_q = (qs.get("clip_ini") or [None])[0]
+                clip_fin_q = (qs.get("clip_fin") or [None])[0]
+                c_ini_v = float(clip_ini_q) if clip_ini_q is not None and clip_ini_q != "" else None
+                c_fin_v = float(clip_fin_q) if clip_fin_q is not None and clip_fin_q != "" else None
                 tmp_jpg = os.path.join("/tmp", f"frame_captura_{os.getpid()}.jpg")
                 res_jpg = generar_caratula_meditacion_luna(
                     numero=num_q,
@@ -1074,6 +1078,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     progreso_seg=pos_q,
                     ruta_salida=tmp_jpg,
                     tipo=tipo_q,
+                    clip_inicio_seg=c_ini_v,
+                    clip_fin_seg=c_fin_v,
                 )
                 if res_jpg and os.path.exists(res_jpg):
                     with open(res_jpg, "rb") as f_img:
@@ -1124,7 +1130,43 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        if self.path == "/logs":
+        if self.path.startswith("/api/audio_preview.mp3"):
+            aud_p = os.path.join("/tmp", "audio_preview_actual.mp3")
+            if not os.path.exists(aud_p) or os.path.getsize(aud_p) < 1000:
+                self.send_response(404)
+                self.end_headers()
+                return
+            total_sz = os.path.getsize(aud_p)
+            rng_hdr = self.headers.get("Range")
+            if rng_hdr and rng_hdr.startswith("bytes="):
+                parts = rng_hdr.replace("bytes=", "").split("-")
+                start_b = int(parts[0]) if parts[0] else 0
+                end_b = int(parts[1]) if (len(parts) > 1 and parts[1]) else total_sz - 1
+                start_b = max(0, min(total_sz - 1, start_b))
+                end_b = max(start_b, min(total_sz - 1, end_b))
+                chunk_len = (end_b - start_b) + 1
+                with open(aud_p, "rb") as f_a:
+                    f_a.seek(start_b)
+                    chunk = f_a.read(chunk_len)
+                self.send_response(206)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start_b}-{end_b}/{total_sz}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            with open(aud_p, "rb") as f_a:
+                full_b = f_a.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(full_b)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(full_b)
+            return
             self.send_response(200)
             self.send_header("Content-type", "text/plain; charset=utf-8")
             self.end_headers()
@@ -1354,6 +1396,21 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"status": "error", "error": str(e_cap)})
             return
 
+        if self.path.startswith("/api/subir_audio_preview"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length <= 0 or length > 80 * 1024 * 1024:
+                    self._send_json(400, {"status": "error", "error": "Audio inválido"})
+                    return
+                body = self.rfile.read(length)
+                aud_p = os.path.join("/tmp", "audio_preview_actual.mp3")
+                with open(aud_p, "wb") as f_a:
+                    f_a.write(body)
+                self._send_json(200, {"status": "ok", "bytes": len(body)})
+            except Exception as e_au:
+                self._send_json(500, {"status": "error", "error": str(e_au)})
+            return
+
         if self.path.startswith("/api/subir_clip_listo"):
             try:
                 parsed_q = urllib.parse.urlparse(self.path)
@@ -1520,6 +1577,21 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok", "job_id": job_id})
             except Exception as e_cap:
                 self._send_json(500, {"status": "error", "error": str(e_cap)})
+            return
+
+        if self.path.startswith("/api/subir_audio_preview"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length <= 0 or length > 80 * 1024 * 1024:
+                    self._send_json(400, {"status": "error", "error": "Audio inválido"})
+                    return
+                body = self.rfile.read(length)
+                aud_p = os.path.join("/tmp", "audio_preview_actual.mp3")
+                with open(aud_p, "wb") as f_a:
+                    f_a.write(body)
+                self._send_json(200, {"status": "ok", "bytes": len(body)})
+            except Exception as e_au:
+                self._send_json(500, {"status": "error", "error": str(e_au)})
             return
 
         if self.path.startswith("/api/subir_clip_listo"):

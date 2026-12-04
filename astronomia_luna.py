@@ -770,6 +770,8 @@ def generar_caratula_meditacion_luna(
     progreso_seg: float = 0.0,
     ruta_salida: str = None,
     tipo: str = "MEDITACION",
+    clip_inicio_seg: float | None = None,
+    clip_fin_seg: float | None = None,
 ) -> str | None:
     """Genera la imagen HD 1280x720 con la luna diaria, datos astronómicos y la barra de avance."""
     tipo_norm = str(tipo or "MEDITACION").strip().upper()
@@ -910,6 +912,14 @@ def generar_caratula_meditacion_luna(
         # Barra llena activa (verde neón vívido)
         if progress_w > 0:
             draw.rounded_rectangle([(bar_x1, bar_y), (bar_x1 + progress_w, bar_y + bar_h)], radius=7, fill=(0, 255, 102))
+
+        # Franja roja del clip capturado si se especificó [clip_inicio_seg, clip_fin_seg]
+        if clip_inicio_seg is not None and clip_fin_seg is not None and clip_fin_seg > clip_inicio_seg:
+            r_c1 = max(0.0, min(1.0, float(clip_inicio_seg) / max(1.0, dur_total)))
+            r_c2 = max(0.0, min(1.0, float(clip_fin_seg) / max(1.0, dur_total)))
+            cx1 = bar_x1 + int(bar_w * r_c1)
+            cx2 = max(cx1 + 4, bar_x1 + int(bar_w * r_c2))
+            draw.rounded_rectangle([(cx1, bar_y - 2), (cx2, bar_y + bar_h + 2)], radius=5, fill=(239, 68, 68), outline=(255, 255, 255), width=1)
 
         # Bolita deslizante con halo verde neón
         dot_cx = bar_x1 + progress_w
