@@ -1053,7 +1053,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                 pos_q = float((qs.get("pos") or [snap.get("posicion_seg", 0.0)])[0])
                 dur_q = float(snap.get("duracion_seg", 0.0) or 0.0)
                 num_q = str(snap.get("numero", "") or "")
-                tit_q = str(snap.get("titulo", "") or "Sala de Voz Telegram")
+                tit_custom_q = str((qs.get("titulo") or [""])[0] or "").strip()
+                tit_q = tit_custom_q or str(snap.get("titulo", "") or "Sala de Voz Telegram")
                 mae_q = str(snap.get("maestro", "") or "")
                 tipo_q = str(snap.get("tipo", "") or "MEDITACION")
                 if not num_q:
@@ -1093,6 +1094,35 @@ class HealthHandler(BaseHTTPRequestHandler):
                 pendientes = list(_COLA_CAPTURAS_VIRALES)
                 _COLA_CAPTURAS_VIRALES.clear()
             self._send_json(200, {"status": "ok", "jobs": pendientes})
+            return
+        if self.path.startswith("/api/estado_captura"):
+            parsed_q = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_q.query)
+            jid = re.sub(r"[^a-zA-Z0-9_\-]", "", (qs.get("job_id") or [""])[0])
+            clip_p = os.path.join("/tmp", "clips_virales", f"{jid}.mp4") if jid else ""
+            ready = bool(clip_p and os.path.exists(clip_p) and os.path.getsize(clip_p) > 1000)
+            self._send_json(200, {
+                "ready": ready,
+                "clip_url": f"/api/descargar_clip?job_id={jid}" if ready else "",
+            })
+            return
+        if self.path.startswith("/api/descargar_clip"):
+            parsed_q = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_q.query)
+            jid = re.sub(r"[^a-zA-Z0-9_\-]", "", (qs.get("job_id") or [""])[0])
+            clip_p = os.path.join("/tmp", "clips_virales", f"{jid}.mp4") if jid else ""
+            if clip_p and os.path.exists(clip_p) and os.path.getsize(clip_p) > 1000:
+                with open(clip_p, "rb") as f_c:
+                    data_c = f_c.read()
+                self.send_response(200)
+                self.send_header("Content-type", "video/mp4")
+                self.send_header("Content-Disposition", f'attachment; filename="momento_viral_{jid}.mp4"')
+                self.send_header("Content-Length", str(len(data_c)))
+                self.end_headers()
+                self.wfile.write(data_c)
+                return
+            self.send_response(404)
+            self.end_headers()
             return
         if self.path == "/logs":
             self.send_response(200)
@@ -1305,6 +1335,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "user_id": uid,
                     "user_name": uname,
                     "es_admin": es_admin,
+                    "titulo": str(datos.get("titulo", "")).strip(),
                     "timestamp_t": timestamp_t,
                     "ventana_seg": max(10.0, min(300.0, ventana_seg)),
                     "modo": modo_req,
@@ -1317,6 +1348,36 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok", "job_id": job_id})
             except Exception as e_cap:
                 self._send_json(500, {"status": "error", "error": str(e_cap)})
+            return
+
+        if self.path.startswith("/api/subir_clip_listo"):
+            try:
+                parsed_q = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed_q.query)
+                jid = re.sub(r"[^a-zA-Z0-9_\-]", "", (qs.get("job_id") or [""])[0])
+                length = int(self.headers.get("Content-Length", 0))
+                if not jid or length <= 0 or length > 60 * 1024 * 1024:
+                    self._send_json(400, {"status": "error", "error": "Clip inválido"})
+                    return
+                body = self.rfile.read(length)
+                clip_dir = os.path.join("/tmp", "clips_virales")
+                os.makedirs(clip_dir, exist_ok=True)
+                clip_p = os.path.join(clip_dir, f"{jid}.mp4")
+                with open(clip_p, "wb") as f_out:
+                    f_out.write(body)
+                # Limpiar clips antiguos (> 15)
+                try:
+                    archivos = sorted(
+                        [os.path.join(clip_dir, x) for x in os.listdir(clip_dir) if x.endswith(".mp4")],
+                        key=os.path.getmtime,
+                    )
+                    for viejo in archivos[:-15]:
+                        os.remove(viejo)
+                except Exception:
+                    pass
+                self._send_json(200, {"status": "ok"})
+            except Exception as e_up:
+                self._send_json(500, {"status": "error", "error": str(e_up)})
             return
 
         if self.path.startswith("/limpiar_cola"):
@@ -1438,6 +1499,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "user_id": uid,
                     "user_name": uname,
                     "es_admin": es_admin,
+                    "titulo": str(datos.get("titulo", "")).strip(),
                     "timestamp_t": timestamp_t,
                     "ventana_seg": max(10.0, min(300.0, ventana_seg)),
                     "modo": modo_req,
@@ -1450,6 +1512,36 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok", "job_id": job_id})
             except Exception as e_cap:
                 self._send_json(500, {"status": "error", "error": str(e_cap)})
+            return
+
+        if self.path.startswith("/api/subir_clip_listo"):
+            try:
+                parsed_q = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed_q.query)
+                jid = re.sub(r"[^a-zA-Z0-9_\-]", "", (qs.get("job_id") or [""])[0])
+                length = int(self.headers.get("Content-Length", 0))
+                if not jid or length <= 0 or length > 60 * 1024 * 1024:
+                    self._send_json(400, {"status": "error", "error": "Clip inválido"})
+                    return
+                body = self.rfile.read(length)
+                clip_dir = os.path.join("/tmp", "clips_virales")
+                os.makedirs(clip_dir, exist_ok=True)
+                clip_p = os.path.join(clip_dir, f"{jid}.mp4")
+                with open(clip_p, "wb") as f_out:
+                    f_out.write(body)
+                # Limpiar clips antiguos (> 15)
+                try:
+                    archivos = sorted(
+                        [os.path.join(clip_dir, x) for x in os.listdir(clip_dir) if x.endswith(".mp4")],
+                        key=os.path.getmtime,
+                    )
+                    for viejo in archivos[:-15]:
+                        os.remove(viejo)
+                except Exception:
+                    pass
+                self._send_json(200, {"status": "ok"})
+            except Exception as e_up:
+                self._send_json(500, {"status": "error", "error": str(e_up)})
             return
 
         if self.path.startswith("/limpiar_cola"):

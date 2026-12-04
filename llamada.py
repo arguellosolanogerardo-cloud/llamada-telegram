@@ -2790,7 +2790,8 @@ async def main() -> None:
 
             pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
             info_obj = (pista_obj or {}).get("info") or {}
-            titulo_j = str(info_obj.get("titulo") or (pista_obj or {}).get("titulo") or "Sesión en Sala").strip()
+            titulo_custom = str(job.get("titulo") or "").strip()
+            titulo_j = titulo_custom or str(info_obj.get("titulo") or (pista_obj or {}).get("titulo") or "Sesión en Sala").strip()
             maestro_j = str(info_obj.get("maestro") or "").strip()
 
             try:
@@ -2852,6 +2853,20 @@ async def main() -> None:
                     enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share if not clip_gen else None)
                 if clip_gen:
                     enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
+                    try:
+                        jid = urllib.parse.quote(str(job.get("id") or ""))
+                        if jid and os.path.exists(clip_gen):
+                            with open(clip_gen, "rb") as f_clip:
+                                clip_bytes = f_clip.read()
+                            req_up = urllib.request.Request(
+                                f"{URL_RENDER_VIRAL}/api/subir_clip_listo?job_id={jid}",
+                                data=clip_bytes,
+                                headers={"Content-Type": "video/mp4"},
+                                method="POST",
+                            )
+                            urllib.request.urlopen(req_up, timeout=30).close()
+                    except Exception as e_up:
+                        print("Nota subiendo clip MP4 a Render:", e_up)
             except Exception as e_proc_cap:
                 print("Nota procesando captura viral:", e_proc_cap)
             finally:

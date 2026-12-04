@@ -83,6 +83,20 @@
         <img id="preview-img" src="" alt="Captura" class="w-full aspect-video object-cover" />
       </div>
 
+      <!-- Título editable -->
+      <div class="space-y-1">
+        <label for="custom-title-input" class="block text-xs text-slate-400">✏️ Título de la captura y el clip:</label>
+        <div class="flex gap-2">
+          <input id="custom-title-input" type="text" maxlength="120"
+                 placeholder="Escribe un título personalizado..."
+                 class="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-400" />
+          <button id="btn-apply-title" type="button"
+                  class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs text-emerald-300 font-semibold">
+            Aplicar
+          </button>
+        </div>
+      </div>
+
       <!-- Selector de ventana retroactiva -->
       <div class="space-y-2">
         <div class="flex items-center justify-between text-xs">
@@ -107,7 +121,15 @@
       <div class="grid grid-cols-2 gap-2.5">
         <button id="btn-share-room"
                 class="col-span-2 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm transition">
-          📢 Compartir Captura + Video en la Sala
+          📢 Generar Clip + Compartir en la Sala
+        </button>
+        <button id="btn-save-device"
+                class="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition">
+          💾 Guardar Captura (PC/Cel)
+        </button>
+        <button id="btn-save-clip" disabled
+                class="py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-400 font-semibold text-xs transition opacity-50">
+          🎥 Guardar Clip MP4 (PC/Cel)
         </button>
         <button id="btn-share-whatsapp"
                 class="py-2.5 rounded-xl bg-green-600 hover:bg-green-500 text-white font-semibold text-xs transition">
@@ -115,11 +137,7 @@
         </button>
         <button id="btn-share-telegram"
                 class="py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs transition">
-          ✈️ Otro Telegram
-        </button>
-        <button id="btn-save-device"
-                class="col-span-2 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition">
-          💾 Guardar Captura en Equipo
+          ✈️ Telegram
         </button>
       </div>
     </div>
@@ -286,6 +304,45 @@
       rangeLabel.textContent = `${fmtMMSS(start)} → ${fmtMMSS(capturedT)} (-${selectedWindowSec}s)`;
     }
 
+    const customTitleInput = document.getElementById('custom-title-input');
+    const btnApplyTitle = document.getElementById('btn-apply-title');
+    const btnSaveClip = document.getElementById('btn-save-clip');
+    let readyClipUrl = '';
+    let clipPollTimer = null;
+
+    function getActiveTitle() {
+      const v = customTitleInput ? customTitleInput.value.trim() : '';
+      return v || state.titulo || 'Momento Viral';
+    }
+
+    function loadMoonFrame(posSeg, customTitle) {
+      if (!state.activo) return;
+      const qTit = customTitle ? `&titulo=${encodeURIComponent(customTitle)}` : '';
+      const frameUrl = `/api/frame_captura.jpg?pos=${posSeg.toFixed(1)}${qTit}&t=${Date.now()}`;
+      fetch(frameUrl)
+        .then(r => r.ok ? r.blob() : null)
+        .then(blob => {
+          if (!blob) return;
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            if (reader.result) {
+              capturedDataUrl = reader.result;
+              previewImg.src = capturedDataUrl;
+            }
+          };
+          reader.readAsDataURL(blob);
+        })
+        .catch(() => {});
+    }
+
+    function resetClipDownloadBtn() {
+      readyClipUrl = '';
+      if (clipPollTimer) { clearInterval(clipPollTimer); clipPollTimer = null; }
+      btnSaveClip.disabled = true;
+      btnSaveClip.className = 'py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-400 font-semibold text-xs transition opacity-50';
+      btnSaveClip.textContent = '🎥 Guardar Clip MP4 (PC/Cel)';
+    }
+
     function triggerCapture() {
       flashEl.style.opacity = '0.75';
       setTimeout(() => { flashEl.style.opacity = '0'; }, 180);
@@ -293,25 +350,10 @@
       capturedT = currentPosition();
       capturedDataUrl = canvas.toDataURL('image/png');
       previewImg.src = capturedDataUrl;
+      if (customTitleInput) customTitleInput.value = state.titulo || '';
+      resetClipDownloadBtn();
       updateRangeLabel();
-
-      if (state.activo) {
-        const frameUrl = `/api/frame_captura.jpg?pos=${capturedT.toFixed(1)}&t=${Date.now()}`;
-        fetch(frameUrl)
-          .then(r => r.ok ? r.blob() : null)
-          .then(blob => {
-            if (!blob) return;
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              if (reader.result) {
-                capturedDataUrl = reader.result;
-                previewImg.src = capturedDataUrl;
-              }
-            };
-            reader.readAsDataURL(blob);
-          })
-          .catch(() => {});
-      }
+      loadMoonFrame(capturedT, getActiveTitle());
 
       jobStatus.classList.add('hidden');
       const blockedLive = state.modo === 'vivo' && !state.es_admin;
@@ -320,6 +362,12 @@
       btnShareRoom.classList.toggle('opacity-50', blockedLive);
 
       modal.classList.remove('hidden');
+    }
+
+    if (btnApplyTitle) {
+      btnApplyTitle.addEventListener('click', () => {
+        loadMoonFrame(capturedT, getActiveTitle());
+      });
     }
 
     stage.addEventListener('dblclick', triggerCapture);
@@ -352,18 +400,30 @@
       if (!capturedDataUrl) return;
       const a = document.createElement('a');
       a.href = capturedDataUrl;
-      a.download = `momento_${fmtMMSS(capturedT).replace(':', '-')}.png`;
+      a.download = `momento_${fmtMMSS(capturedT).replace(':', '-')}.jpg`;
       a.click();
+    });
+
+    btnSaveClip.addEventListener('click', () => {
+      if (!readyClipUrl) return;
+      const a = document.createElement('a');
+      a.href = readyClipUrl;
+      a.download = `clip_viral_${fmtMMSS(capturedT).replace(':', '-')}.mp4`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     });
 
     document.getElementById('btn-share-whatsapp').addEventListener('click', async () => {
       const start = Math.max(0, capturedT - selectedWindowSec);
-      const text = `✨ Momento viral: "${state.titulo}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})`;
+      const tit = getActiveTitle();
+      const clipFull = readyClipUrl ? `\n🎥 Video MP4: ${window.location.origin}${readyClipUrl}` : '';
+      const text = `✨ Momento especial: "${tit}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})${clipFull}`;
       if (navigator.share && capturedDataUrl) {
         try {
           const blob = await (await fetch(capturedDataUrl)).blob();
-          const file = new File([blob], 'momento_viral.png', { type: 'image/png' });
-          await navigator.share({ title: 'Momento Viral', text, files: [file] });
+          const file = new File([blob], 'momento_especial.jpg', { type: 'image/jpeg' });
+          await navigator.share({ title: tit, text, files: [file] });
           return;
         } catch (_) {}
       }
@@ -372,18 +432,21 @@
 
     document.getElementById('btn-share-telegram').addEventListener('click', () => {
       const start = Math.max(0, capturedT - selectedWindowSec);
-      const text = `✨ Momento viral: "${state.titulo}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})`;
+      const tit = getActiveTitle();
+      const clipFull = readyClipUrl ? `${window.location.origin}${readyClipUrl}` : window.location.href;
+      const text = `✨ Momento especial: "${tit}" (${fmtMMSS(start)} - ${fmtMMSS(capturedT)})`;
       if (tg && tg.switchInlineQuery) {
         tg.switchInlineQuery(text, ['users', 'groups', 'channels']);
       } else {
-        window.open(`https://t.me/share/url?url=${encodeURIComponent(window.location.href)}&text=${encodeURIComponent(text)}`, '_blank');
+        window.open(`https://t.me/share/url?url=${encodeURIComponent(clipFull)}&text=${encodeURIComponent(text)}`, '_blank');
       }
     });
 
     btnShareRoom.addEventListener('click', async () => {
       btnShareRoom.disabled = true;
+      resetClipDownloadBtn();
       jobStatus.classList.remove('hidden');
-      jobStatus.textContent = '⏳ Enviando solicitud a la sala para recortar captura y video...';
+      jobStatus.textContent = '⏳ Generando captura + clip MP4 y enviando al chat del grupo...';
 
       try {
         const res = await fetch('/api/solicitar_captura', {
@@ -391,6 +454,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             init_data: tg ? tg.initData : '',
+            titulo: getActiveTitle(),
             timestamp_t: capturedT,
             ventana_seg: selectedWindowSec,
             modo: state.modo || 'reproduccion'
@@ -402,7 +466,29 @@
           btnShareRoom.disabled = false;
           return;
         }
-        jobStatus.textContent = '✅ Solicitud recibida. La sala publicará la captura y el clip MP4 en segundos.';
+        jobStatus.textContent = '⏳ Solicitud enviada. Codificando clip MP4 (tarda ~15-30s)...';
+        const jid = data.job_id;
+        let intentos = 0;
+        clipPollTimer = setInterval(async () => {
+          intentos++;
+          try {
+            const rSt = await fetch(`/api/estado_captura?job_id=${encodeURIComponent(jid)}`);
+            const st = await rSt.json();
+            if (st.ready && st.clip_url) {
+              clearInterval(clipPollTimer);
+              clipPollTimer = null;
+              readyClipUrl = st.clip_url;
+              btnSaveClip.disabled = false;
+              btnSaveClip.className = 'py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition';
+              btnSaveClip.textContent = '🎥 Descargar Clip MP4';
+              jobStatus.textContent = '✅ ¡Listo! Enviado al chat del grupo y disponible abajo para descargar en tu PC o celular.';
+            } else if (intentos >= 30) {
+              clearInterval(clipPollTimer);
+              clipPollTimer = null;
+              jobStatus.textContent = '✅ Enviado al chat del grupo en Telegram.';
+            }
+          } catch (_) {}
+        }, 2000);
         if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
       } catch (e) {
         jobStatus.textContent = '❌ Error de red al contactar con el servidor.';
