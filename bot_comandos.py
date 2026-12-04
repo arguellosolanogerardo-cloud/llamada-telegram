@@ -1121,7 +1121,6 @@ class HealthHandler(BaseHTTPRequestHandler):
                 return
         if self.path.startswith(("/tarea_hoy", "/catchup", "/publicar_tarea_hoy", "/trigger_tarea")):
             try:
-                import urllib.parse
                 parsed_u = urllib.parse.urlparse(self.path)
                 params_q = urllib.parse.parse_qs(parsed_u.query)
                 es_forzar = params_q.get("forzar", ["false"])[0].lower() in ("true", "1", "si", "yes")
