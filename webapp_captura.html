@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Momento Viral - Sala de Voz</title>
+  <title>Captura de Mensajes Especiales - Sala de Voz</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
@@ -34,7 +34,7 @@
   <!-- Encabezado -->
   <header class="w-full max-w-xl flex items-center justify-between">
     <div>
-      <h1 class="text-lg font-bold tracking-wide text-emerald-400">✨ CAPTURA DE MOMENTOS VIRALES</h1>
+      <h1 class="text-lg font-bold tracking-wide text-emerald-400">✨ CAPTURA DE MENSAJES ESPECIALES</h1>
       <p id="status-badge" class="text-xs text-slate-400">Conectando con la sala...</p>
     </div>
     <span id="mode-pill" class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-800 border border-slate-700 text-slate-300">
@@ -254,6 +254,7 @@
         if (state.activo) {
           statusBadge.textContent = state.en_pausa ? '⏸️ En pausa' : '🟢 En curso en la sala';
           modePill.textContent = state.modo === 'vivo' ? '🎙️ Micrófono en vivo' : '🎵 Audio del Bot';
+          if (typeof maybeRefreshMainMoon === 'function') maybeRefreshMainMoon();
         } else {
           statusBadge.textContent = 'Sin reproducción activa en este momento';
           modePill.textContent = 'En espera';
@@ -263,10 +264,46 @@
       }
     }
 
+    const bgMoonImg = new Image();
+    let bgMoonReady = false;
+    let lastMainMoonFetch = 0;
+    bgMoonImg.onload = () => { bgMoonReady = true; };
+
+    function maybeRefreshMainMoon(force = false) {
+      if (!state.activo) return;
+      const now = Date.now();
+      if (!force && (now - lastMainMoonFetch) < 4000) return;
+      lastMainMoonFetch = now;
+      const posR = Math.round(currentPosition());
+      const qClip = (hasActiveSelection && trimEnd > trimStart)
+        ? `&clip_ini=${trimStart.toFixed(1)}&clip_fin=${trimEnd.toFixed(1)}`
+        : '';
+      bgMoonImg.src = `/api/frame_captura.jpg?pos=${posR}${qClip}&t=${now}`;
+    }
+
     function drawFrame() {
       animPhase += 0.025;
       const w = canvas.width;
       const h = canvas.height;
+      const pos = currentPosition();
+      const dur = state.duracion_seg || 0;
+      liveClock.textContent = dur > 0 ? `${fmtMMSS(pos)} / ${fmtMMSS(dur)}` : fmtMMSS(pos);
+
+      if (state.activo && bgMoonReady && bgMoonImg.naturalWidth > 0) {
+        ctx.drawImage(bgMoonImg, 0, 0, w, h);
+        // Franja roja instantánea sobre la barra de astronomia_luna (x=180..1100, y=550, h=14)
+        if (hasActiveSelection && dur > 0 && trimEnd > trimStart) {
+          const bX = 180, bW = 920, bY = 550, bH = 14;
+          const r1 = Math.max(0, Math.min(1, trimStart / dur));
+          const r2 = Math.max(0, Math.min(1, trimEnd / dur));
+          const rx = bX + bW * r1;
+          const rw = Math.max(5, bW * (r2 - r1));
+          ctx.fillStyle = '#ef4444';
+          ctx.fillRect(rx, bY - 2, rw, bH + 4);
+        }
+        requestAnimationFrame(drawFrame);
+        return;
+      }
 
       // Fondo espacial suave
       const grad = ctx.createLinearGradient(0, 0, 0, h);
@@ -313,10 +350,6 @@
       ctx.fillText(state.maestro ? `👤 ${state.maestro.slice(0, 45)}` : 'RADIO / SALA EN VIVO', cx, h - 130);
 
       // Barra de progreso
-      const pos = currentPosition();
-      const dur = state.duracion_seg || 0;
-      liveClock.textContent = dur > 0 ? `${fmtMMSS(pos)} / ${fmtMMSS(dur)}` : fmtMMSS(pos);
-
       const barW = w - 200;
       const barX = 100;
       const barY = h - 92;
