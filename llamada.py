@@ -2861,10 +2861,13 @@ async def main() -> None:
                     ]
                 }
 
-                if img_gen:
-                    enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share if not clip_gen else None)
+                solo_descarga = bool(job.get("solo_descarga"))
+                if not solo_descarga:
+                    if img_gen:
+                        enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share if not clip_gen else None)
+                    if clip_gen:
+                        enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
                 if clip_gen:
-                    enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
                     try:
                         jid = urllib.parse.quote(str(job.get("id") or ""))
                         if jid and os.path.exists(clip_gen):
@@ -2891,6 +2894,7 @@ async def main() -> None:
 
         async def background_viral_sync():
             ultimo_audio_subido = ""
+            ultimo_vivo_upload_ts = 0.0
             while True:
                 await asyncio.sleep(2.0)
                 try:
@@ -2915,6 +2919,34 @@ async def main() -> None:
                             except Exception as e_ap:
                                 print("Nota subiendo audio preview a Render:", e_ap)
                         asyncio.create_task(asyncio.to_thread(_subir_preview_bg, ruta_subir_preview))
+                    elif (not es_repro) and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 5.0:
+                        ahora_ts = time.time()
+                        if (ahora_ts - ultimo_vivo_upload_ts) >= 12.0:
+                            ultimo_vivo_upload_ts = ahora_ts
+                            def _subir_vivo_bg():
+                                tmp_w = os.path.join(CARPETA_MEDITACIONES, "capturas_virales", "prev_vivo.wav")
+                                tmp_m = os.path.join(CARPETA_MEDITACIONES, "capturas_virales", "prev_vivo.mp3")
+                                try:
+                                    os.makedirs(os.path.dirname(tmp_w), exist_ok=True)
+                                    d_exp = ring_buffer_vivo.export_wav(tmp_w, last_seconds=180.0)
+                                    if d_exp >= 2.0:
+                                        fbin = obtener_ffmpeg_bin()
+                                        if fbin:
+                                            subprocess.run([fbin, "-y", "-i", tmp_w, "-b:a", "64k", "-f", "mp3", tmp_m],
+                                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                                        src_up = tmp_m if (os.path.exists(tmp_m) and os.path.getsize(tmp_m) > 1000) else tmp_w
+                                        with open(src_up, "rb") as f_vp:
+                                            v_bytes = f_vp.read()
+                                        req_vp = urllib.request.Request(
+                                            f"{URL_RENDER_VIRAL}/api/subir_audio_preview",
+                                            data=v_bytes,
+                                            headers={"Content-Type": "audio/mpeg"},
+                                            method="POST",
+                                        )
+                                        urllib.request.urlopen(req_vp, timeout=25).close()
+                                except Exception:
+                                    pass
+                            asyncio.create_task(asyncio.to_thread(_subir_vivo_bg))
 
                     payload_sync = {
                         "activo": True if (es_repro or (ring_buffer_vivo and ring_buffer_vivo.duration_seconds() >= 2.0)) else False,

@@ -170,8 +170,8 @@
                 class="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition">
           💾 Guardar Captura (PC/Cel)
         </button>
-        <button id="btn-save-clip" disabled
-                class="py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-400 font-semibold text-xs transition opacity-50">
+        <button id="btn-save-clip"
+                class="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition">
           🎥 Guardar Clip MP4 (PC/Cel)
         </button>
         <button id="btn-share-whatsapp"
@@ -531,8 +531,8 @@
     function resetClipDownloadBtn() {
       readyClipUrl = '';
       if (clipPollTimer) { clearInterval(clipPollTimer); clipPollTimer = null; }
-      btnSaveClip.disabled = true;
-      btnSaveClip.className = 'py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-400 font-semibold text-xs transition opacity-50';
+      btnSaveClip.disabled = false;
+      btnSaveClip.className = 'py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition';
       btnSaveClip.textContent = '🎥 Guardar Clip MP4 (PC/Cel)';
     }
 
@@ -589,33 +589,39 @@
     });
 
     if (btnPlayClip && clipAudioPlayer) {
+      let clipPlayOffset = 0;
       btnPlayClip.addEventListener('click', async () => {
         if (isPlayingClip) {
           stopClipPlayback();
           return;
         }
         try {
-          if (!clipAudioPlayer.src || !clipAudioPlayer.src.includes('/api/audio_preview.mp3')) {
-            clipAudioPlayer.src = `/api/audio_preview.mp3?t=${Date.now()}`;
-          }
-          clipAudioPlayer.currentTime = trimStart;
+          btnPlayClip.textContent = '⏳ Cargando audio del tramo...';
+          clipPlayOffset = state.modo === 'vivo' ? 0 : trimStart;
+          const qSeg = state.modo === 'vivo'
+            ? `t=${Date.now()}`
+            : `start=${trimStart.toFixed(1)}&end=${trimEnd.toFixed(1)}&t=${Date.now()}`;
+          clipAudioPlayer.src = `/api/audio_preview.mp3?${qSeg}`;
+          clipAudioPlayer.load();
           await clipAudioPlayer.play();
           isPlayingClip = true;
           if (trimPlayhead) trimPlayhead.classList.remove('hidden');
           updatePlayBtnLabel();
         } catch (err) {
+          isPlayingClip = false;
+          updatePlayBtnLabel();
           jobStatus.classList.remove('hidden');
-          jobStatus.textContent = '⏳ El audio de preescucha aún se está cargando en el servidor; intenta en unos segundos.';
+          jobStatus.textContent = '⏳ El audio de preescucha aún se está subiendo al servidor; intenta en unos segundos.';
         }
       });
 
       clipAudioPlayer.addEventListener('timeupdate', () => {
         if (!isPlayingClip) return;
-        const cur = clipAudioPlayer.currentTime;
+        const cur = clipPlayOffset + clipAudioPlayer.currentTime;
         const span = Math.max(1, trimBoundMax - trimBoundMin);
         const pCur = Math.max(0, Math.min(100, ((cur - trimBoundMin) / span) * 100));
         if (trimPlayhead) trimPlayhead.style.left = `${pCur}%`;
-        if (cur >= trimEnd) {
+        if (clipPlayOffset === 0 && cur >= (trimEnd - trimStart)) {
           stopClipPlayback();
         }
       });
@@ -640,14 +646,74 @@
       a.click();
     });
 
-    btnSaveClip.addEventListener('click', () => {
-      if (!readyClipUrl) return;
+    function triggerMp4Download(urlMp4) {
       const a = document.createElement('a');
-      a.href = readyClipUrl;
+      a.href = urlMp4;
       a.download = `clip_especial_${fmtMMSS(trimStart).replace(':', '-')}_a_${fmtMMSS(trimEnd).replace(':', '-')}.mp4`;
       document.body.appendChild(a);
       a.click();
       a.remove();
+    }
+
+    btnSaveClip.addEventListener('click', async () => {
+      if (readyClipUrl) {
+        triggerMp4Download(readyClipUrl);
+        return;
+      }
+      btnSaveClip.disabled = true;
+      btnSaveClip.textContent = '⏳ Generando MP4...';
+      jobStatus.classList.remove('hidden');
+      jobStatus.textContent = `⏳ Preparando tu clip MP4 (${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)}) para descargar...`;
+      try {
+        const res = await fetch('/api/solicitar_captura', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            init_data: tg ? tg.initData : '',
+            solo_descarga: true,
+            titulo: getActiveTitle(),
+            timestamp_t: trimEnd,
+            t_inicio: trimStart,
+            t_fin: trimEnd,
+            ventana_seg: Math.max(MIN_CLIP_SEC, trimEnd - trimStart),
+            modo: state.modo || 'reproduccion'
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          jobStatus.textContent = `❌ ${data.error || 'No se pudo generar el clip.'}`;
+          resetClipDownloadBtn();
+          return;
+        }
+        const jid = data.job_id;
+        let intentos = 0;
+        if (clipPollTimer) clearInterval(clipPollTimer);
+        clipPollTimer = setInterval(async () => {
+          intentos++;
+          try {
+            const rSt = await fetch(`/api/estado_captura?job_id=${encodeURIComponent(jid)}`);
+            const st = await rSt.json();
+            if (st.ready && st.clip_url) {
+              clearInterval(clipPollTimer);
+              clipPollTimer = null;
+              readyClipUrl = st.clip_url;
+              btnSaveClip.disabled = false;
+              btnSaveClip.className = 'py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition';
+              btnSaveClip.textContent = '🎥 Descargar Clip MP4';
+              jobStatus.textContent = '✅ ¡Clip MP4 listo! Descargando en tu equipo...';
+              triggerMp4Download(readyClipUrl);
+            } else if (intentos >= 45) {
+              clearInterval(clipPollTimer);
+              clipPollTimer = null;
+              resetClipDownloadBtn();
+              jobStatus.textContent = '⚠️ El clip tardó demasiado; inténtalo de nuevo.';
+            }
+          } catch (_) {}
+        }, 2000);
+      } catch (e) {
+        resetClipDownloadBtn();
+        jobStatus.textContent = '❌ Error de red generando el clip MP4.';
+      }
     });
 
     document.getElementById('btn-share-whatsapp').addEventListener('click', async () => {

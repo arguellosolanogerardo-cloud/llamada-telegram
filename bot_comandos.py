@@ -1136,6 +1136,37 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self.send_response(404)
                 self.end_headers()
                 return
+            parsed_q = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_q.query)
+            s_q = (qs.get("start") or [None])[0]
+            e_q = (qs.get("end") or [None])[0]
+            if s_q is not None and e_q is not None:
+                try:
+                    t_s = max(0.0, float(s_q))
+                    t_e = max(t_s + 1.0, float(e_q))
+                    dur_q = min(300.0, t_e - t_s)
+                    import shutil, subprocess
+                    fbin = shutil.which("ffmpeg")
+                    if fbin:
+                        tmp_seg = os.path.join("/tmp", f"seg_prev_{os.getpid()}.mp3")
+                        cmd_seg = [
+                            fbin, "-y", "-ss", f"{t_s:.2f}", "-t", f"{dur_q:.2f}",
+                            "-i", aud_p, "-vn", "-c:a", "copy", "-f", "mp3", tmp_seg
+                        ]
+                        r_seg = subprocess.run(cmd_seg, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                        if r_seg.returncode == 0 and os.path.exists(tmp_seg) and os.path.getsize(tmp_seg) > 500:
+                            with open(tmp_seg, "rb") as f_s:
+                                seg_bytes = f_s.read()
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/mpeg")
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Length", str(len(seg_bytes)))
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            self.wfile.write(seg_bytes)
+                            return
+                except Exception:
+                    pass
             total_sz = os.path.getsize(aud_p)
             rng_hdr = self.headers.get("Range")
             if rng_hdr and rng_hdr.startswith("bytes="):
@@ -1379,6 +1410,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "user_id": uid,
                     "user_name": uname,
                     "es_admin": es_admin,
+                    "solo_descarga": bool(datos.get("solo_descarga", False)),
                     "titulo": str(datos.get("titulo", "")).strip(),
                     "timestamp_t": timestamp_t,
                     "t_inicio": float(t_inicio_req) if t_inicio_req is not None else None,
@@ -1562,6 +1594,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "user_id": uid,
                     "user_name": uname,
                     "es_admin": es_admin,
+                    "solo_descarga": bool(datos.get("solo_descarga", False)),
                     "titulo": str(datos.get("titulo", "")).strip(),
                     "timestamp_t": timestamp_t,
                     "t_inicio": float(t_inicio_req) if t_inicio_req is not None else None,
