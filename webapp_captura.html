@@ -104,11 +104,12 @@
           <span id="range-label" class="font-mono text-emerald-400 font-semibold">00:00 → 00:00 (0s)</span>
         </div>
 
-        <!-- Barra de tiempo con corchetes deslizables -->
-        <div id="trim-track" class="relative h-11 bg-slate-950 border border-slate-700 rounded-xl select-none touch-none overflow-hidden px-3 flex items-center">
-          <div class="w-full h-2 bg-slate-800 rounded-full relative">
-            <div id="trim-selection" class="absolute top-0 bottom-0 bg-red-500/85 rounded-full"></div>
-            <div id="trim-playhead" class="hidden absolute -top-2 -bottom-2 w-0.5 bg-white shadow"></div>
+        <!-- Barra de tiempo con onda de audio + corchetes deslizables -->
+        <div id="trim-track" class="relative h-16 bg-slate-950 border border-slate-700 rounded-xl select-none touch-none overflow-hidden px-3 flex flex-col justify-end pb-1.5">
+          <canvas id="trim-waveform" width="600" height="44" class="w-full h-11 block pointer-events-none"></canvas>
+          <div class="w-full h-2 bg-slate-800 rounded-full relative mt-0.5">
+            <div id="trim-selection" class="absolute top-0 bottom-0 bg-red-500/90 rounded-full"></div>
+            <div id="trim-playhead" class="hidden absolute -top-11 -bottom-1 w-0.5 bg-white shadow"></div>
           </div>
           <!-- Corchete Inicio [ -->
           <div id="handle-start" role="slider" aria-label="Inicio del clip"
@@ -392,6 +393,8 @@
     const lblStartTime = document.getElementById('lbl-start-time');
     const lblEndTime = document.getElementById('lbl-end-time');
     const trimPlayhead = document.getElementById('trim-playhead');
+    const trimWaveform = document.getElementById('trim-waveform');
+    const wfCtx = trimWaveform ? trimWaveform.getContext('2d') : null;
     const clipAudioPlayer = document.getElementById('clip-audio-player');
     const btnPlayClip = document.getElementById('btn-play-clip');
 
@@ -401,8 +404,41 @@
     let trimEnd = 120;
     let hasActiveSelection = false;
     let isPlayingClip = false;
+    let waveformPeaks = [];
     const MIN_CLIP_SEC = 5;
     const MAX_CLIP_SEC = 300;
+
+    function drawTrimWaveform(pStartPct, pEndPct) {
+      if (!wfCtx || !trimWaveform) return;
+      const w = trimWaveform.width;
+      const h = trimWaveform.height;
+      wfCtx.clearRect(0, 0, w, h);
+      const peaks = waveformPeaks.length > 0
+        ? waveformPeaks
+        : Array.from({ length: 120 }, (_, i) => 0.18 + 0.14 * Math.abs(Math.sin(i * 0.35)));
+      const n = peaks.length;
+      const barW = w / n;
+      const gap = Math.max(1, barW * 0.22);
+      for (let i = 0; i < n; i++) {
+        const pct = (i / n) * 100;
+        const inSel = pct >= pStartPct && pct <= pEndPct;
+        const bh = Math.max(3, peaks[i] * (h - 2));
+        wfCtx.fillStyle = inSel ? 'rgba(255, 255, 255, 0.92)' : 'rgba(148, 163, 184, 0.32)';
+        wfCtx.fillRect(i * barW, h - bh, Math.max(1.5, barW - gap), bh);
+      }
+    }
+
+    async function loadWaveform() {
+      try {
+        const res = await fetch(`/api/audio_waveform.json?bins=120&t=${Date.now()}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data.peaks) && data.peaks.length > 0) {
+          waveformPeaks = data.peaks;
+          renderTrimmer();
+        }
+      } catch (_) {}
+    }
 
     function updatePlayBtnLabel() {
       if (!btnPlayClip) return;
@@ -430,6 +466,7 @@
       rangeLabel.textContent = `${fmtMMSS(trimStart)} → ${fmtMMSS(trimEnd)} (${durClip}s)`;
       lblStartTime.textContent = fmtMMSS(trimStart);
       lblEndTime.textContent = fmtMMSS(trimEnd);
+      drawTrimWaveform(pStart, pEnd);
       updatePlayBtnLabel();
     }
 
@@ -554,6 +591,7 @@
       resetClipDownloadBtn();
       applyPresetWindow(selectedWindowSec);
       loadMoonFrame(trimEnd, getActiveTitle());
+      loadWaveform();
 
       jobStatus.classList.add('hidden');
       const blockedLive = state.modo === 'vivo' && !state.es_admin;

@@ -1198,6 +1198,55 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(full_b)
             return
+        if self.path.startswith("/api/audio_waveform.json"):
+            aud_p = os.path.join("/tmp", "audio_preview_actual.mp3")
+            if not os.path.exists(aud_p) or os.path.getsize(aud_p) < 1000:
+                self._send_json(200, {"status": "empty", "peaks": []})
+                return
+            try:
+                parsed_q = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed_q.query)
+                bins = max(40, min(200, int((qs.get("bins") or ["120"])[0])))
+                st_a = os.stat(aud_p)
+                cache_key = (st_a.st_size, int(st_a.st_mtime), bins)
+                global _WAVEFORM_CACHE
+                if "_WAVEFORM_CACHE" not in globals():
+                    _WAVEFORM_CACHE = {}
+                if cache_key in _WAVEFORM_CACHE:
+                    self._send_json(200, {"status": "ok", "peaks": _WAVEFORM_CACHE[cache_key]})
+                    return
+                import shutil, subprocess, array
+                fbin = shutil.which("ffmpeg")
+                peaks = []
+                if fbin:
+                    cmd_wf = [fbin, "-v", "quiet", "-i", aud_p, "-ac", "1", "-ar", "1000", "-f", "s16le", "-"]
+                    proc = subprocess.run(cmd_wf, capture_output=True, timeout=15)
+                    if proc.returncode == 0 and len(proc.stdout) >= 200:
+                        arr = array.array("h")
+                        raw_b = proc.stdout[: len(proc.stdout) - (len(proc.stdout) % 2)]
+                        arr.frombytes(raw_b)
+                        n_tot = len(arr)
+                        step = max(1, n_tot // bins)
+                        raw_peaks = []
+                        for i in range(bins):
+                            seg = arr[i * step : (i + 1) * step]
+                            if not seg:
+                                raw_peaks.append(0)
+                            else:
+                                # Muestreo rápido cada N muestras dentro del bin
+                                sub_step = max(1, len(seg) // 32)
+                                mx = max(abs(x) for x in seg[::sub_step])
+                                raw_peaks.append(mx)
+                        top_mx = max(raw_peaks) if raw_peaks else 1
+                        top_mx = max(1, top_mx)
+                        peaks = [round(max(0.06, min(1.0, p / top_mx)), 3) for p in raw_peaks]
+                if peaks:
+                    _WAVEFORM_CACHE.clear()
+                    _WAVEFORM_CACHE[cache_key] = peaks
+                self._send_json(200, {"status": "ok" if peaks else "empty", "peaks": peaks})
+            except Exception:
+                self._send_json(200, {"status": "empty", "peaks": []})
+            return
             self.send_response(200)
             self.send_header("Content-type", "text/plain; charset=utf-8")
             self.end_headers()
