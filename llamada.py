@@ -2095,7 +2095,21 @@ async def _resolver_entidad_grupo_robusta(client, grupo_raw: str):
 
 async def main() -> None:
     tz_col = ZoneInfo("America/Bogota")
-    inicio_llamada = datetime.now(tz_col)
+    ahora_real = datetime.now(tz_col)
+
+    # Guardia horaria para ejecuciones automáticas (cron): evitar abrir sala de madrugada por retrasos de GitHub Actions
+    es_cron_llamada = (
+        os.environ.get("CALL_EVENT_NAME") == "schedule"
+        or os.environ.get("FORZAR_APERTURA", "").strip().lower() == "false"
+    )
+    if es_cron_llamada and not (19 <= ahora_real.hour <= 23):
+        print(
+            f"⛔ [Guardia Horaria] Cron de llamada disparado fuera de horario nocturno "
+            f"({ahora_real.strftime('%Y-%m-%d %H:%M')} Colombia). Ventana permitida: 19:00-23:59. Omitiendo apertura."
+        )
+        return
+
+    inicio_llamada = ahora_real
     if inicio_llamada.hour < 4:
         inicio_llamada -= timedelta(days=1)
     fecha_hoy = inicio_llamada.strftime("%Y-%m-%d")
@@ -2330,6 +2344,7 @@ async def main() -> None:
             return
 
         # 1. Crear o reutilizar la sala de voz (con hasta 4 intentos resilientes)
+        sala_ya_existia = bool(full_chat and full_chat.call)
         ultimo_error_call = None
         if not full_chat.call:
             for intento_call in range(1, 5):
@@ -2377,10 +2392,17 @@ async def main() -> None:
             notificar_alerta_dueno(msg_nocall)
             raise RuntimeError(msg_nocall)
 
-        # Enviar aviso inicial con panel interactivo
+        # Enviar aviso inicial con panel interactivo (evitar duplicar en reintentos si la sala ya estaba activa)
         url_llamada = await obtener_url_llamada(client, entidad, full_chat)
         print("Enlace de llamada obtenido para el botón:", url_llamada)
-        avisar_con_bot(AVISO, boton_url=url_llamada, es_efimero=False)
+        try:
+            intento_actual = int(os.environ.get("LLAMADA_INTENTO", "1") or "1")
+        except Exception:
+            intento_actual = 1
+        if intento_actual == 1 or not sala_ya_existia:
+            avisar_con_bot(AVISO, boton_url=url_llamada, es_efimero=False)
+        else:
+            print(f"ℹ️ Reintento #{intento_actual} con sala ya activa; omitiendo reenvío de aviso inicial.")
 
         input_call = full_chat.call
         try:

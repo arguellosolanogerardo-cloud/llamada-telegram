@@ -79,7 +79,7 @@ jobs:
             echo "=========================================="
             START_TS=$(date +%s)
             set +e
-            python -u llamada.py
+            LLAMADA_INTENTO=$intento python -u llamada.py
             EXIT_CODE=$?
             set -e
             END_TS=$(date +%s)
@@ -116,6 +116,8 @@ jobs:
           CALL_TITLE: ${{ inputs.titulo != '' && inputs.titulo || 'VIDEOLLAMADA GRUPO LA VERDAD OS HARA LIBRES.' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MODO_DIAGNOSTICO: ${{ github.event_name == 'push' && 'true' || inputs.modo_diagnostico || 'false' }}
+          CALL_EVENT_NAME: ${{ github.event_name }}
+          FORZAR_APERTURA: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
           AVISO: |
             📞 ¡Empieza la llamada diaria!
             🕗 7:56 pm Colombia | {CA} San José, California

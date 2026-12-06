@@ -43,31 +43,44 @@ def _en_ventana_publicacion(ahora: datetime | None = None) -> bool:
     return 3 <= dt.hour < 12
 
 def _cargar_historial_remoto_github() -> dict:
-    """Obtiene registro_publicaciones_3am.json desde GitHub si hay token (cache 60s)."""
+    """Obtiene registro_publicaciones_3am.json desde GitHub (API con token o raw público, cache 60s)."""
     import time as _time
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if not token:
-        return {}
     ahora_ts = _time.time()
-    if (ahora_ts - _GH_HISTORIAL_CACHE["ts"]) < 60 and isinstance(_GH_HISTORIAL_CACHE["data"], dict):
+    if (ahora_ts - _GH_HISTORIAL_CACHE["ts"]) < 60 and isinstance(_GH_HISTORIAL_CACHE["data"], dict) and _GH_HISTORIAL_CACHE["data"]:
         return _GH_HISTORIAL_CACHE["data"]
+
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        try:
+            import base64
+            url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/data/registro_publicaciones_3am.json"
+            req = urllib.request.Request(url, headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.v3+json",
+                "User-Agent": "ScheduleMeditaciones",
+            })
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                raw_b64 = payload.get("content", "")
+                if raw_b64:
+                    decoded = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                    if isinstance(decoded, dict):
+                        _GH_HISTORIAL_CACHE["ts"] = ahora_ts
+                        _GH_HISTORIAL_CACHE["data"] = decoded
+                        return decoded
+        except Exception:
+            pass
+
+    # Respaldo sin token: leer raw.githubusercontent.com para sobrevivir reinicios de Render
     try:
-        import base64
-        url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/data/registro_publicaciones_3am.json"
-        req = urllib.request.Request(url, headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github.v3+json",
-            "User-Agent": "ScheduleMeditaciones",
-        })
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            raw_b64 = payload.get("content", "")
-            if raw_b64:
-                decoded = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
-                if isinstance(decoded, dict):
-                    _GH_HISTORIAL_CACHE["ts"] = ahora_ts
-                    _GH_HISTORIAL_CACHE["data"] = decoded
-                    return decoded
+        raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/data/registro_publicaciones_3am.json?t={int(ahora_ts)}"
+        req_raw = urllib.request.Request(raw_url, headers={"User-Agent": "ScheduleMeditaciones"})
+        with urllib.request.urlopen(req_raw, timeout=5) as resp_raw:
+            decoded_raw = json.loads(resp_raw.read().decode("utf-8"))
+            if isinstance(decoded_raw, dict):
+                _GH_HISTORIAL_CACHE["ts"] = ahora_ts
+                _GH_HISTORIAL_CACHE["data"] = decoded_raw
+                return decoded_raw
     except Exception:
         pass
     return {}
@@ -250,8 +263,11 @@ def registrar_publicacion_exitosa(fecha_iso: str = None, msg_id: int | str = Non
     _guardar_json(HISTORIAL_PUB_FILE, historial)
     print(f"📊 [3AM] Publicación registrada para {fecha_iso}: {conteo}/{MAX_PUBLICACIONES_POR_DIA} realizadas.")
     try:
-        import threading
-        threading.Thread(target=_sincronizar_github_historial_pub, args=(dict(historial),), daemon=True).start()
+        if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CI") == "true":
+            _sincronizar_github_historial_pub(dict(historial))
+        else:
+            import threading
+            threading.Thread(target=_sincronizar_github_historial_pub, args=(dict(historial),), daemon=True).start()
     except Exception:
         pass
     return conteo

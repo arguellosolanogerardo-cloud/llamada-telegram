@@ -20,6 +20,8 @@ concurrency:
 jobs:
   publicar_o_despertar:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout del repositorio
         uses: actions/checkout@v4
@@ -151,6 +153,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           TG_GROUP: ${{ secrets.TG_GROUP }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           HORA_COL=$(python -c "from datetime import datetime, timezone, timedelta; now=datetime.now(timezone(timedelta(hours=-5))); print(now.hour)")
           EVENTO="${{ github.event_name }}"
