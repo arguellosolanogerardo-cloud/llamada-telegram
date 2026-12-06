@@ -478,21 +478,10 @@ def obtener_duracion_segundos(ruta_audio: str) -> float:
 def obtener_sonido_campana_inicio() -> str:
     """Busca el archivo de sonido para el inicio de la meditación o genera uno por defecto."""
     candidatos = [
-        "sonido AL INICIO PAJAROS de meditacion.wav",
-        os.path.join("data", "sonido AL INICIO PAJAROS de meditacion.wav"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido AL INICIO PAJAROS de meditacion.wav"),
-        "sonido inicio de meditacion.mp3",
-        os.path.join("data", "sonido inicio de meditacion.mp3"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido inicio de meditacion.mp3"),
-        "sonido inicio meditacion.mp3",
-        "sonido inicio meditacion.flac",
-        "sonido inicio meditacion.wav",
-        os.path.join("data", "sonido inicio meditacion.mp3"),
-        os.path.join("data", "sonido inicio meditacion.flac"),
-        os.path.join("data", "sonido inicio meditacion.wav"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido inicio meditacion.mp3"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido inicio meditacion.flac"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido inicio meditacion.wav"),
+        "preset_soft_chime_before.wav",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "preset_soft_chime_before.wav"),
+        os.path.join("data", "preset_soft_chime_before.wav"),
+        os.path.join(CARPETA_MEDITACIONES, "preset_soft_chime_before.wav"),
     ]
     for c in candidatos:
         if os.path.exists(c) and os.path.getsize(c) > 1000:
@@ -503,21 +492,10 @@ def obtener_sonido_campana_inicio() -> str:
 def obtener_sonido_campana_salida() -> str:
     """Busca el archivo de sonido para el final de la meditación o genera uno por defecto."""
     candidatos = [
-        "sonido AL FINAL PAJAROS de meditacion.mp3.wav",
-        os.path.join("data", "sonido AL FINAL PAJAROS de meditacion.mp3.wav"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido AL FINAL PAJAROS de meditacion.mp3.wav"),
-        "sonido final de meditacion.mp3",
-        os.path.join("data", "sonido final de meditacion.mp3"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido final de meditacion.mp3"),
-        "sonido salida meditacion.mp3",
-        "sonido salida meditacion.wav",
-        "sonido salida meditacion.flac",
-        os.path.join("data", "sonido salida meditacion.mp3"),
-        os.path.join("data", "sonido salida meditacion.wav"),
-        os.path.join("data", "sonido salida meditacion.flac"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido salida meditacion.mp3"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido salida meditacion.wav"),
-        os.path.join(CARPETA_MEDITACIONES, "sonido salida meditacion.flac"),
+        "preset_soft_chime_after.wav",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "preset_soft_chime_after.wav"),
+        os.path.join("data", "preset_soft_chime_after.wav"),
+        os.path.join(CARPETA_MEDITACIONES, "preset_soft_chime_after.wav"),
     ]
     for c in candidatos:
         if os.path.exists(c) and os.path.getsize(c) > 1000:
