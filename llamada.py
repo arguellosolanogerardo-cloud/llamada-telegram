@@ -2780,8 +2780,13 @@ async def main() -> None:
 
         def cancelar_espera_post_meditacion():
             nonlocal tarea_espera_post_meditacion
+            try:
+                tarea_actual = asyncio.current_task()
+            except RuntimeError:
+                tarea_actual = None
             if tarea_espera_post_meditacion and not tarea_espera_post_meditacion.done():
-                tarea_espera_post_meditacion.cancel()
+                if tarea_espera_post_meditacion is not tarea_actual:
+                    tarea_espera_post_meditacion.cancel()
             tarea_espera_post_meditacion = None
 
         # ---------------- Ecualizador automático de voz (mejorar_audio.py) ----------------
@@ -3402,12 +3407,15 @@ async def main() -> None:
                         print(f"⏳ Esperando {espera_min} minutos antes de reproducir pista {sig_idx + 1}...")
                         cancelar_espera_post_meditacion()
                         async def _esperar_wd_sig(idx_target, mins):
+                            nonlocal tarea_espera_post_meditacion
                             try:
                                 await asyncio.sleep(mins * 60)
+                                tarea_espera_post_meditacion = None
                                 if not reproduciendo_meditacion and idx_target not in pistas_completadas:
+                                    print(f"⏰ Espera de {mins} min concluida (watchdog): iniciando automáticamente Pista #{idx_target + 1}...")
                                     await reproducir_meditacion(idx_target)
                             except asyncio.CancelledError:
-                                pass
+                                print(f"⏹️ Espera post-meditación (watchdog) de {mins} min cancelada por comando manual.")
                         tarea_espera_post_meditacion = asyncio.create_task(_esperar_wd_sig(sig_idx, espera_min))
                     else:
                         avisar_con_bot(
@@ -4025,6 +4033,11 @@ async def main() -> None:
 
                 with open("repro_debug.txt", "a", encoding="utf-8") as f: f.write(f"reproducir_meditacion termino todo y retorna True.\\n")
                 return True
+            except asyncio.CancelledError:
+                if token_reproduccion == mi_token_repro:
+                    reproduciendo_meditacion = False
+                    eq_estado["cambiando"] = False
+                raise
             except Exception as e:
                 if token_reproduccion == mi_token_repro:
                     reproduciendo_meditacion = False
@@ -4516,9 +4529,13 @@ async def main() -> None:
                                     )
                                     cancelar_espera_post_meditacion()
                                     async def _esperar_y_reproducir_sig(idx_target, mins):
+                                        nonlocal tarea_espera_post_meditacion
                                         try:
                                             await asyncio.sleep(mins * 60)
-                                            await reproducir_meditacion(idx_target)
+                                            tarea_espera_post_meditacion = None
+                                            if not reproduciendo_meditacion and idx_target not in pistas_completadas:
+                                                print(f"⏰ Espera de {mins} min concluida: iniciando automáticamente Pista #{idx_target + 1}...")
+                                                await reproducir_meditacion(idx_target)
                                         except asyncio.CancelledError:
                                             print(f"⏹️ Espera post-meditación de {mins} min cancelada por comando manual.")
                                     tarea_espera_post_meditacion = asyncio.create_task(_esperar_y_reproducir_sig(sig_idx, espera_min))
