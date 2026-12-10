@@ -2560,7 +2560,16 @@ async def main() -> None:
         # ── Grabador por frames entrantes (Direction.INCOMING / Device.MICROPHONE) ──
         # RecordStream(ruta) delegaba en un ffmpeg vía shell que en el runner terminaba con archivos vacíos.
         # Ahora PyTgCalls entrega los frames PCM por SSRC y los mezclamos/escribimos nosotros en un .raw.
-        grabador = {"fh": None, "ruta_mp3": None, "frames": 0, "bytes": 0, "ultimo_log": 0.0, "suscrito": False}
+        grabador = {
+            "fh": None,
+            "ruta_mp3": None,
+            "frames": 0,
+            "bytes": 0,
+            "ultimo_log": 0.0,
+            "ultimo_frame_ts": 0.0,
+            "ultimo_reassert": 0.0,
+            "suscrito": False,
+        }
 
         def cerrar_segmento_grabacion():
             fh = grabador.get("fh")
@@ -2582,13 +2591,55 @@ async def main() -> None:
             grabador["fh"] = open(ruta_raw, "ab")
             grabador["ruta_mp3"] = ruta_mp3
 
+        async def reasegurar_record_stream(motivo: str = ""):
+            """Re-inyecta input_call y asegura que PyTgCalls siga entregando frames entrantes (RecordStream)."""
+            if not tgcalls:
+                return
+            grabador["ultimo_reassert"] = time.time()
+            try:
+                resolved_id_rec = await tgcalls.resolve_chat_id(destino)
+                if hasattr(tgcalls, "_app") and hasattr(tgcalls._app, "_bind_client") and hasattr(tgcalls._app._bind_client, "_cache"):
+                    tgcalls._app._bind_client._cache.set_cache(resolved_id_rec, input_call)
+                    tgcalls._app._bind_client._cache.set_cache(destino, input_call)
+            except Exception:
+                pass
+            from pytgcalls.types import RecordStream
+            from pytgcalls.types.raw import AudioParameters as _AP
+            await tgcalls.record(destino, RecordStream(True, _AP(GRAB_SAMPLE_RATE, GRAB_CANALES)))
+            if motivo:
+                print(f"🎙️ RecordStream asegurado ({motivo}).")
+
         async def iniciar_segmento_grabacion(ruta_mp3: str):
             """Abre el .raw del segmento y asegura que PyTgCalls entregue frames entrantes (RecordStream EXTERNAL)."""
             abrir_segmento_grabacion(ruta_mp3)
-            if tgcalls:
-                from pytgcalls.types import RecordStream
-                from pytgcalls.types.raw import AudioParameters as _AP
-                await tgcalls.record(destino, RecordStream(True, _AP(GRAB_SAMPLE_RATE, GRAB_CANALES)))
+            await reasegurar_record_stream()
+
+        def pausar_grabacion_por_reproduccion(motivo: str = "reproduccion"):
+            """Cierra temporalmente el segmento actual al iniciar meditación/oración sin marcar pausa manual."""
+            if grabador.get("fh"):
+                cerrar_segmento_grabacion()
+                print(f"🎙️ Segmento de grabación cerrado temporalmente ({motivo}).")
+
+        async def reanudar_grabacion_automatica(motivo: str = "post_audio"):
+            """Abre un nuevo segmento consecutivo y reactiva PyTgCalls RecordStream para capturar intervenciones hasta cerrar la sala."""
+            nonlocal contador_segmentos, grabacion_activa
+            if grabacion_cancelada or grabacion_pausada or reproduciendo_meditacion or oracion_activa_hoy:
+                return
+            if not tgcalls:
+                return
+            try:
+                if not grabador.get("fh"):
+                    contador_segmentos += 1
+                    nueva_ruta = os.path.join(CARPETA_ASISTENCIAS, f"grabacion_seg_{contador_segmentos}_{fecha_hoy}.mp3")
+                    if nueva_ruta not in segmentos_grabados:
+                        segmentos_grabados.append(nueva_ruta)
+                    await iniciar_segmento_grabacion(nueva_ruta)
+                    grabacion_activa = True
+                    print(f"🎙️ Grabación automática reanudada ({motivo}) -> {os.path.basename(nueva_ruta)}")
+                else:
+                    await reasegurar_record_stream(motivo)
+            except Exception as e_ra:
+                print(f"Nota reanudando grabación automática ({motivo}):", e_ra)
 
         async def pausar_grabacion():
             nonlocal grabacion_pausada
@@ -2689,6 +2740,7 @@ async def main() -> None:
                                     fh.write(bloque)
                                     grabador["frames"] += 1
                                     grabador["bytes"] += len(bloque)
+                                    grabador["ultimo_frame_ts"] = time.time()
                             ahora_g = time.time()
                             if ahora_g - grabador["ultimo_log"] > 300:
                                 grabador["ultimo_log"] = ahora_g
@@ -3341,13 +3393,7 @@ async def main() -> None:
                         reproduciendo_meditacion = False
                         await desbloquear_todos_los_participantes()
                         await _emitir_anuncio_cierre_tts(p_idx)
-                        if not grabacion_cancelada and not grabacion_pausada:
-                            if ruta_grabacion_post not in segmentos_grabados:
-                                segmentos_grabados.append(ruta_grabacion_post)
-                            try:
-                                await iniciar_segmento_grabacion(ruta_grabacion_post)
-                            except Exception as e_rec:
-                                print("Nota reanudando grabación durante espera de 30m:", e_rec)
+                        await reanudar_grabacion_automatica("watchdog_espera_entre_pistas")
                         avisar_con_bot(
                             f"🧘 **Primera reproducción finalizada.** Los micrófonos han sido restablecidos.\n\n"
                             f"⏳ **En {espera_min} minutos se reproducirá automáticamente el siguiente audio encolado:**\n{txt_sig}",
@@ -3375,14 +3421,7 @@ async def main() -> None:
                     await desbloquear_todos_los_participantes()
                     await _emitir_anuncio_cierre_tts(p_idx)
                     avisar_con_bot("🧘 **Sesión finalizada:** Los micrófonos han sido restablecidos. ¡Esperamos que hayan tenido una gran sesión!", es_efimero=False)
-                    if not grabacion_cancelada and not grabacion_pausada:
-                        if ruta_grabacion_post not in segmentos_grabados:
-                            segmentos_grabados.append(ruta_grabacion_post)
-                        try:
-                            await iniciar_segmento_grabacion(ruta_grabacion_post)
-                            print(f"🎙️ Grabación post-meditación iniciada vía watchdog -> {ruta_grabacion_post}")
-                        except Exception as e_rec:
-                            print("Nota reanudando grabación vía watchdog:", e_rec)
+                    await reanudar_grabacion_automatica("watchdog_fin_sesion")
 
 
         async def saltar_a_posicion(nueva_pos: float) -> bool:
@@ -3579,6 +3618,7 @@ async def main() -> None:
                                 await tgcalls.leave_call(destino)
                             except Exception:
                                 pass
+                        await reanudar_grabacion_automatica("panel_stop")
                         if tarea_panel_progreso and not tarea_panel_progreso.done():
                             tarea_panel_progreso.cancel()
                         if msg_panel_meditacion_id:
@@ -3647,6 +3687,7 @@ async def main() -> None:
                                 await tgcalls.leave_call(destino)
                             except Exception:
                                 pass
+                        await reanudar_grabacion_automatica("panel_stop")
                         for aid in list(admin_ids):
                             if aid != me.id:
                                 try:
@@ -3655,6 +3696,7 @@ async def main() -> None:
                                 except Exception:
                                     pass
                         await desbloquear_todos_los_participantes()
+                        await reanudar_grabacion_automatica("panel_abrir")
                         try:
                             await client(ToggleGroupCallSettingsRequest(call=input_call, join_muted=False))
                         except Exception:
@@ -3710,6 +3752,7 @@ async def main() -> None:
             meditacion_activa_hoy = True
             eq_estado["cambiando"] = True
             ruta_caratula_actual = ""
+            pausar_grabacion_por_reproduccion(f"inicio_pista_{pista_idx + 1}")
 
             if tarea_panel_progreso and not tarea_panel_progreso.done():
                 tarea_panel_progreso.cancel()
@@ -3989,6 +4032,7 @@ async def main() -> None:
                 with open("repro_debug.txt", "a", encoding="utf-8") as f: f.write(f"Excepcion general reproduciendo: {e}\\n")
                 print("Error reproduciendo meditación:", e)
                 ultimo_error_reproduccion = str(e)
+                await reanudar_grabacion_automatica("error_reproduccion")
                 return False
 
         _bg_tasks = set()
@@ -4361,6 +4405,8 @@ async def main() -> None:
                 if dur > 0:
                     await asyncio.sleep(dur + 0.3)
                 print(f"🔔 Audio efímero reproducido con éxito: {os.path.basename(ruta_audio)}")
+                if not grabacion_cancelada and not grabacion_pausada and not reproduciendo_meditacion and not oracion_activa_hoy:
+                    await reanudar_grabacion_automatica("post_audio_efimero")
             except Exception as e_ef:
                 print(f"Nota reproduciendo audio efímero ({os.path.basename(ruta_audio)}):", e_ef)
 
@@ -4462,6 +4508,7 @@ async def main() -> None:
                                         msg_panel_meditacion_id = None
                                     await desbloquear_todos_los_participantes()
                                     await _emitir_anuncio_cierre_tts(p_fin)
+                                    await reanudar_grabacion_automatica("stream_ended_espera_entre_pistas")
                                     avisar_con_bot(
                                         f"🧘 **Primera reproducción finalizada.** Los micrófonos han sido restablecidos.\n\n"
                                         f"⏳ **En {espera_min} minutos se reproducirá automáticamente el siguiente audio encolado (o usa `/reproducir` / `/saltaraudio` para iniciarlo ya):**\n{txt_sig}",
@@ -4492,6 +4539,7 @@ async def main() -> None:
                                             tarea_panel_progreso.cancel()
                                         msg_panel_meditacion_id = None
                                         await desbloquear_todos_los_participantes()
+                                        await reanudar_grabacion_automatica("stream_ended_error_siguiente")
                             else:
                                 reproduciendo_meditacion = False
                                 try:
@@ -4515,14 +4563,7 @@ async def main() -> None:
                                 await _emitir_anuncio_cierre_tts(p_fin)
                                 avisar_con_bot("🧘 **Sesión finalizada:** Los micrófonos han sido restablecidos. ¡Esperamos que hayan tenido una gran sesión!", es_efimero=False)
                                 # Reanudar grabación para el segmento post-meditación si no fue cancelada
-                                if not grabacion_cancelada and not grabacion_pausada:
-                                    if ruta_grabacion_post not in segmentos_grabados:
-                                        segmentos_grabados.append(ruta_grabacion_post)
-                                    try:
-                                        await iniciar_segmento_grabacion(ruta_grabacion_post)
-                                        print(f"🎙️ Grabación post-meditación (preguntas y testimonios) iniciada exitosamente -> {ruta_grabacion_post}")
-                                    except Exception as e:
-                                        print("Nota reanudando grabación tras meditación:", e)
+                                await reanudar_grabacion_automatica("stream_ended_fin_sesion")
             except Exception as e:
                 print("Nota configurando StreamEnded handler:", e)
 
@@ -4758,6 +4799,7 @@ async def main() -> None:
                             await tgcalls.leave_call(destino)
                         except Exception:
                             pass
+                    await reanudar_grabacion_automatica("cmd_saltaraudio_fin")
                     if tarea_panel_progreso and not tarea_panel_progreso.done():
                         tarea_panel_progreso.cancel()
                     if msg_panel_meditacion_id:
@@ -4887,6 +4929,7 @@ async def main() -> None:
                     except Exception as e:
                         print("Nota saliendo de tgcalls al detener:", e)
                 await desbloquear_todos_los_participantes()
+                await reanudar_grabacion_automatica("cmd_detener")
                 await responder_admin("⏹️ **Reproducción finalizada.** Modo meditación desactivado y micrófonos restablecidos para todos.")
                 avisar_con_bot("⏹️ **Reproducción finalizada.** Los micrófonos han sido restablecidos.", es_efimero=False)
             elif cmd in ("/desbloquearadmins", "/liberaradmins", "/blindaradmins"):
@@ -4915,6 +4958,7 @@ async def main() -> None:
                         await tgcalls.leave_call(destino)
                     except Exception as e_lv:
                         print("Nota saliendo de tgcalls al desbloquear:", e_lv)
+                await reanudar_grabacion_automatica("cmd_abrir")
                 desbloqueados_count = 0
                 for aid in list(admin_ids):
                     if aid != me.id:
@@ -4925,6 +4969,7 @@ async def main() -> None:
                         except Exception:
                             pass
                 await desbloquear_todos_los_participantes()
+                await reanudar_grabacion_automatica("nat_abrir")
                 try:
                     await client(ToggleGroupCallSettingsRequest(call=input_call, join_muted=False))
                 except Exception:
@@ -5652,6 +5697,7 @@ async def main() -> None:
                     except Exception as e:
                         print("Nota al detener:", e)
                 await desbloquear_todos_los_participantes()
+                await reanudar_grabacion_automatica("nat_detener")
                 await responder_nat("⏹️ Reproducción finalizada. Micrófonos restablecidos y desbloqueados.")
             # Siguiente audio en la cola de reproducción
             elif any(p in texto_raw for p in ["siguiente audio", "pasar al siguiente audio", "saltar audio", "siguiente meditacion", "siguiente meditación", "pasar audio"]):
@@ -5678,6 +5724,7 @@ async def main() -> None:
                     if tgcalls:
                         await tgcalls.leave_call(destino)
                     await desbloquear_todos_los_participantes()
+                    await reanudar_grabacion_automatica("nat_siguiente_fin")
                     await responder_nat("⏹️ Reproducción finalizada y micrófonos desbloqueados.")
                 else:
                     await responder_nat("ℹ️ No hay más pistas pendientes en la cola de hoy.")
@@ -5693,6 +5740,7 @@ async def main() -> None:
                     except Exception:
                         pass
                 await desbloquear_todos_los_participantes()
+                await reanudar_grabacion_automatica("nat_abrir")
                 try:
                     await client(ToggleGroupCallSettingsRequest(call=input_call, join_muted=False))
                 except Exception:
@@ -5939,6 +5987,7 @@ async def main() -> None:
                     avisar_con_bot(txt_alerta_med, es_efimero=True)
                 elif prefijo:
                     avisar_con_bot(f"{prefijo}Los micrófonos han sido habilitados para la comunidad.", es_efimero=True)
+                    await reanudar_grabacion_automatica("fin_oracion_sin_meditacion")
 
             # 8:32 PM: Reproducción automática de la meditación
             if hora_col == 20 and min_col >= 32 and not reproduccion_iniciada:
@@ -5969,6 +6018,26 @@ async def main() -> None:
                         reproduccion_iniciada = True
                         await reproducir_meditacion(idx_p)
                         break
+
+            # Watchdog auto-reparador de grabación continua: garantiza grabar TODAS las intervenciones hasta cerrar la sala
+            if (
+                tgcalls
+                and not grabacion_cancelada
+                and not grabacion_pausada
+                and not reproduciendo_meditacion
+                and not oracion_activa_hoy
+            ):
+                ahora_wd_rec = time.time()
+                if not grabador.get("fh"):
+                    await reanudar_grabacion_automatica("watchdog_fh_cerrado")
+                elif (
+                    (ahora_wd_rec - grabador.get("ultimo_reassert", 0.0)) >= 45.0
+                    and (ahora_wd_rec - grabador.get("ultimo_frame_ts", 0.0)) >= 45.0
+                ):
+                    try:
+                        await reasegurar_record_stream("watchdog_sin_frames")
+                    except Exception as e_wd_rec:
+                        print("Nota reasegurando RecordStream en watchdog:", e_wd_rec)
 
             try:
                 call_info = await client(GetGroupCallRequest(call=input_call, limit=100))
@@ -6722,7 +6791,7 @@ async def main() -> None:
                         "-b:a", "64k",
                         ruta_grabacion_completa
                     ]
-                    r_cat = subprocess.run(cmd_cat, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+                    r_cat = subprocess.run(cmd_cat, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
                     if os.path.exists(ruta_grabacion_completa) and os.path.getsize(ruta_grabacion_completa) > 1000:
                         audio_para_ia = ruta_grabacion_completa
                         print(f"🎙️ Grabaciones unidas exitosamente con ffmpeg -> {ruta_grabacion_completa} ({os.path.getsize(ruta_grabacion_completa)} bytes)")
