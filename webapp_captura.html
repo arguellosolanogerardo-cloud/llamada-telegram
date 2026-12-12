@@ -27,6 +27,36 @@
       font-weight: 700;
       border-color: #4ade80;
     }
+    .capture-fab-big {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 112px;
+      height: 112px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      filter: drop-shadow(0 0 8px rgba(120, 220, 255, 0.45));
+      transition: transform 0.16s ease, filter 0.2s ease;
+    }
+    .capture-fab-big:hover { transform: scale(1.06); }
+    .capture-fab-big:active { transform: scale(0.94); }
+    .capture-fab-big .phase1,
+    .capture-fab-big .phase1 img,
+    .capture-fab-big .phase2 {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      pointer-events: none;
+      transition: opacity 0.15s ease;
+    }
+    .capture-fab-big .phase2 { opacity: 0; }
+    .capture-fab-big.is-capturing .phase1 { opacity: 0; }
+    .capture-fab-big.is-capturing .phase2 { opacity: 1; }
   </style>
 </head>
 <body class="min-h-screen flex flex-col items-center justify-between p-4">
@@ -60,11 +90,35 @@
       </div>
     </div>
 
-    <!-- Botón accesible alternativo por si el usuario prefiere un toque -->
-    <button id="btn-manual-capture"
-            class="mt-4 w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-slate-950 font-bold text-sm shadow-lg transition">
-      📸 Capturar Momento Ahora (o haz doble clic arriba)
-    </button>
+    <!-- Botón animado grande y centrado (Fase 1 cíclica -> Fase 2 al tocar) -->
+    <div class="mt-5 flex flex-col items-center justify-center gap-2">
+      <button id="btn-manual-capture" type="button" class="capture-fab-big" aria-label="Capturar Momento Ahora">
+        <picture class="phase1">
+          <source srcset="/webapp/assets/capture-btn-phase1.webp?v=1" type="image/webp" />
+          <img src="/webapp/assets/capture-btn-phase1.gif?v=1" alt="" />
+        </picture>
+        <img id="capture-phase2-img" class="phase2" src="" alt="" />
+      </button>
+      <span class="text-xs text-sky-200/80 tracking-wide">Toca para capturar momento</span>
+    </div>
+    <script>
+      (function () {
+        const btn = document.getElementById('btn-manual-capture');
+        const p2 = document.getElementById('capture-phase2-img');
+        if (!btn || !p2) return;
+        let t = 0;
+        btn.addEventListener('click', () => {
+          if (btn.classList.contains('is-capturing')) return;
+          p2.src = '/webapp/assets/capture-btn-phase2.webp?t=' + Date.now();
+          btn.classList.add('is-capturing');
+          clearTimeout(t);
+          t = setTimeout(() => {
+            btn.classList.remove('is-capturing');
+            p2.removeAttribute('src');
+          }, 10100);
+        });
+      })();
+    </script>
   </main>
 
   <footer class="w-full max-w-xl text-center text-[11px] text-slate-500">

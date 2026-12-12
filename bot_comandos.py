@@ -1012,6 +1012,22 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def do_GET(self):
+        if self.path.startswith("/webapp/assets/"):
+            nombre = os.path.basename(self.path.split("?")[0])
+            ruta_asset = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", nombre)
+            if os.path.isfile(ruta_asset):
+                ctype = "image/webp" if nombre.endswith(".webp") else "image/gif"
+                with open(ruta_asset, "rb") as fh:
+                    contenido = fh.read()
+                self.send_response(200)
+                self.send_header("Content-type", ctype)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(contenido)
+            else:
+                self.send_response(404)
+                self.end_headers()
+            return
         if self.path.startswith("/webapp/captura"):
             ruta_html = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_captura.html")
             if os.path.exists(ruta_html):
