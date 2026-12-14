@@ -361,5 +361,13 @@
     "titulo": "Mensaje 1112 Antes y después de la meditación. (Asociado a la Meditación 1112)",
     "indice": 32,
     "fecha_iso": "2026-12-10"
+  },
+  {
+    "fecha": "2026-12-13 22:53:52",
+    "tipo": "MEDITACION",
+    "numero": 1080,
+    "titulo": "Estamos en el momento del gran cambio",
+    "indice": 35,
+    "fecha_iso": "2026-12-13"
   }
 ]

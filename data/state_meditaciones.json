@@ -1,10 +1,10 @@
 {
-  "fecha_actualizacion": "2026-12-10",
-  "indice": 33,
-  "tipo_programado": "MENSAJE",
-  "numero_programado": 1113,
-  "ultimo_reproducido": 1112,
-  "ultimo_tipo": "MENSAJE",
+  "fecha_actualizacion": "2026-12-13",
+  "indice": 36,
+  "tipo_programado": "MEDITACION",
+  "numero_programado": 1079,
+  "ultimo_reproducido": 1080,
+  "ultimo_tipo": "MEDITACION",
   "override": false,
-  "descripcion": "Completado MENSAJE #1112 el 2026-12-10. Siguiente programado: MENSAJE #1113 (índice 33)"
+  "descripcion": "Completado MEDITACION #1080 el 2026-12-13. Siguiente programado: MEDITACION #1079 (índice 36)"
 }
