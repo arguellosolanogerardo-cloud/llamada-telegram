@@ -123,7 +123,7 @@ def calcular_astronomia_lunar(fecha_hora: datetime.datetime = None, lat: float =
     }
 
 
-def render_moon_disc(radius: int = 110, illumination: float = 84.6, is_waxing: bool = True) -> Image.Image:
+def render_moon_disc(radius: int = 110, illumination: float = 84.6, is_waxing: bool = True, tilt_deg: float = -45.0) -> Image.Image:
     """Genera un disco lunar hiperrealista con textura fotográfica de alta resolución, mares y cráteres reales, brillo ceniciento 3D y aura celestial."""
     size = radius * 2
     cx, cy = radius, radius
@@ -177,6 +177,8 @@ def render_moon_disc(radius: int = 110, illumination: float = 84.6, is_waxing: b
                         d_m.line([(x_left, y), (min(x_right, x_term), y)], fill=255)
 
             mask = mask.filter(ImageFilter.GaussianBlur(1.8))
+            if tilt_deg:
+                mask = mask.rotate(tilt_deg, resample=Image.BICUBIC)
 
             # Combinar lado iluminado y lado oscuro
             combined = dark_moon.copy()

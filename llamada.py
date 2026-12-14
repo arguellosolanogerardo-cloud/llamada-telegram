@@ -3100,7 +3100,7 @@ async def main() -> None:
                     ],
                     [
                         {"text": "🎬 PANTALLA EDITAR MENSAJE ESPECIAL", "url": f"{URL_RENDER_VIRAL}/webapp/captura"},
-                        {"text": "📸 Capturar (-2m)", "callback_data": "panel_capturar_viral"},
+                        {"text": "🔴 CAPTURAR MOMENTO [- 2/+ 1]", "callback_data": "panel_capturar_viral", "style": "danger"},
                     ]
                 ]
             }

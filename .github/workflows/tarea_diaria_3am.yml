@@ -47,7 +47,7 @@ jobs:
           FORZAR_INPUT="${{ github.event.inputs.forzar }}"
 
           # 2. Consultar estado en Render ANTES de decidir
-          STATUS_JSON=$(curl -s --max-time 30 "https://bot-meditaciones.onrender.com/estado_cola" || echo "{}")
+          STATUS_JSON=$(curl -s --retry 3 --retry-delay 10 --max-time 60 "https://bot-meditaciones.onrender.com/estado_cola" || echo "{}")
           echo "Estado reportado por Render: $STATUS_JSON"
 
           # 3. Verificar si ya se encuentra publicada
