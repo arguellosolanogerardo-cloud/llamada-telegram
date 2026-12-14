@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -289,6 +292,144 @@ def generar_captura_momento(
     return ruta_salida if os.path.exists(ruta_salida) else None
 
 
+def _formatear_tiempo_ass(segundos: float) -> str:
+    """Formatea segundos a H:MM:SS.cs para subtítulos ASS."""
+    s = max(0.0, float(segundos))
+    h = int(s // 3600)
+    m = int((s % 3600) // 60)
+    r = int(s % 60)
+    cs = min(99, int((s - int(s)) * 100))
+    return f"{h}:{m:02d}:{r:02d}.{cs:02d}"
+
+
+def generar_subtitulos_ass(segments: list[dict], ruta_ass: str) -> Optional[str]:
+    """Genera un archivo .ass con estilo karaoke en la franja inferior."""
+    if not segments:
+        return None
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 1280",
+        "PlayResY: 720",
+        "WrapStyle: 0",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Karaoke,Arial,44,&H0066E0FF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,3,1,2,60,60,70,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    count = 0
+    for seg in segments:
+        clean = str(seg.get("text") or "").replace("\r", " ").replace("\n", " ").replace("{", "").replace("}", "").strip()
+        if not clean:
+            continue
+        t_s = _formatear_tiempo_ass(float(seg.get("start", 0.0)))
+        t_e = _formatear_tiempo_ass(float(seg.get("end", 0.0)))
+        lines.append(f"Dialogue: 1,{t_s},{t_e},Karaoke,,0,0,0,,{clean}")
+        count += 1
+    if count == 0:
+        return None
+    os.makedirs(os.path.dirname(os.path.abspath(ruta_ass)), exist_ok=True)
+    with open(ruta_ass, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return ruta_ass
+
+
+def formatear_transcripcion_expandible(segments: list[dict], t_inicio: float) -> str:
+    """Formatea los segmentos con [MM:SS] dentro de un blockquote expandible HTML para Telegram."""
+    if not segments:
+        return ""
+    lineas = []
+    for seg in segments:
+        txt = str(seg.get("text") or "").strip()
+        if not txt:
+            continue
+        marca = formatear_mm_ss(float(t_inicio) + float(seg.get("start", 0.0)))
+        lineas.append(f"[{marca}] {html.escape(txt)}")
+    if not lineas:
+        return ""
+    cuerpo = "\n".join(lineas)
+    # Límite de mensaje de texto en Telegram: 4096 caracteres
+    max_cuerpo = 3800
+    if len(cuerpo) > max_cuerpo:
+        cuerpo = cuerpo[: max_cuerpo - 3].rstrip() + "..."
+    return f"📝 <b>Texto del clip</b> (toca para expandir):\n<blockquote expandable>{cuerpo}</blockquote>"
+
+
+def transcribir_tramo_audio(
+    ruta_audio: str,
+    t_inicio: float,
+    t_fin: float,
+) -> list[dict]:
+    """Extrae el tramo [t_inicio, t_fin] a WAV 16kHz mono y lo transcribe con faster-whisper."""
+    if not ruta_audio or not os.path.exists(ruta_audio):
+        return []
+    fbin = obtener_ffmpeg_bin()
+    if not fbin:
+        return []
+
+    script_whisper = os.environ.get(
+        "WHISPER_SCRIPT_PATH",
+        r"C:\RADIO3LAVOZDELAMOR999FM\scripts\transcribe_clip.py",
+    )
+    if not os.path.exists(script_whisper):
+        return []
+
+    py_whisper = os.environ.get(
+        "WHISPER_PYTHON_BIN",
+        r"C:\RADIO3LAVOZDELAMOR999FM\.venv-whisper\Scripts\python.exe",
+    )
+    if not os.path.exists(py_whisper):
+        py_whisper = sys.executable
+
+    duracion = max(1.0, float(t_fin) - float(t_inicio))
+    tmp_wav = None
+    try:
+        fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_clip_")
+        os.close(fd)
+        cmd_ext = [
+            fbin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", str(max(0.0, float(t_inicio))),
+            "-t", f"{duracion:.2f}",
+            "-i", ruta_audio,
+            "-vn", "-ac", "1", "-ar", "16000",
+            tmp_wav,
+        ]
+        res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+        if res_ext.returncode != 0 or not os.path.exists(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
+            return []
+
+        res_tr = subprocess.run(
+            [py_whisper, script_whisper, tmp_wav],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        if res_tr.returncode != 0:
+            return []
+        for line in reversed((res_tr.stdout or "").splitlines()):
+            s = line.strip()
+            if s.startswith("["):
+                data = json.loads(s)
+                if isinstance(data, list):
+                    return data
+                break
+        return []
+    except Exception:
+        return []
+    finally:
+        if tmp_wav and os.path.exists(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+
+
 def recortar_clip_retroactivo(
     ruta_audio: str,
     t_inicio: float,
@@ -296,6 +437,7 @@ def recortar_clip_retroactivo(
     ruta_salida: str,
     ruta_video: Optional[str] = None,
     ruta_imagen_fallback: Optional[str] = None,
+    ruta_ass: Optional[str] = None,
 ) -> Optional[str]:
     """Recorta con ffmpeg un clip MP4 del intervalo [t_inicio, t_fin] listo para Telegram/WhatsApp."""
     if not ruta_audio or not os.path.exists(ruta_audio):
@@ -308,6 +450,13 @@ def recortar_clip_retroactivo(
     os.makedirs(os.path.dirname(os.path.abspath(ruta_salida)), exist_ok=True)
 
     visual_src = ruta_video if (ruta_video and os.path.exists(ruta_video)) else ruta_imagen_fallback
+    ass_filter = ""
+    if ruta_ass and os.path.exists(ruta_ass):
+        ass_esc = ruta_ass.replace("\\", "/")
+        if len(ass_esc) >= 2 and ass_esc[1] == ":":
+            ass_esc = ass_esc[0] + "\\:" + ass_esc[2:]
+        ass_filter = f",ass='{ass_esc}'"
+
     cmd = [fbin, "-y"]
 
     if visual_src and os.path.exists(visual_src):
@@ -326,7 +475,7 @@ def recortar_clip_retroactivo(
                 "-map",
                 "1:a:0",
                 "-vf",
-                "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+                f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p{ass_filter}",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -353,6 +502,7 @@ def recortar_clip_retroactivo(
             [
                 "-t",
                 f"{duracion:.2f}",
+                *(["-vf", ass_filter.lstrip(",")] if ass_filter else []),
                 "-c:v",
                 "libx264",
                 "-preset",

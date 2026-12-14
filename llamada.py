@@ -2817,8 +2817,11 @@ async def main() -> None:
                 RingBufferAudioVivo,
                 calcular_ventana_retroactiva,
                 formatear_mm_ss,
+                formatear_transcripcion_expandible,
                 generar_captura_momento,
+                generar_subtitulos_ass,
                 recortar_clip_retroactivo,
+                transcribir_tramo_audio,
             )
             ring_buffer_vivo = RingBufferAudioVivo(max_seconds=180.0, sample_rate=GRAB_SAMPLE_RATE, channels=GRAB_CANALES)
         except Exception as e_cv_imp:
@@ -2842,6 +2845,7 @@ async def main() -> None:
             os.makedirs(carp_tmp, exist_ok=True)
             ruta_jpg = os.path.join(carp_tmp, f"captura_{ts_id}.jpg")
             ruta_mp4 = os.path.join(carp_tmp, f"clip_{ts_id}.mp4")
+            ruta_ass_tmp = os.path.join(carp_tmp, f"sub_{ts_id}.ass")
             ruta_wav_tmp = None
 
             pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
@@ -2882,16 +2886,21 @@ async def main() -> None:
                 else:
                     return
 
-                img_gen = generar_captura_momento(
-                    ruta_salida=ruta_jpg,
-                    titulo=titulo_j,
-                    maestro=maestro_j,
-                    t_inicio=t_ini,
-                    t_fin=t_fin,
-                    capturado_por=uname_j,
-                    ruta_video=ruta_src_video,
-                    modo=modo_j,
-                )
+                img_gen = None
+                if not (ruta_src_video and os.path.exists(ruta_src_video)):
+                    img_gen = generar_captura_momento(
+                        ruta_salida=ruta_jpg,
+                        titulo=titulo_j,
+                        maestro=maestro_j,
+                        t_inicio=t_ini,
+                        t_fin=t_fin,
+                        capturado_por=uname_j,
+                        ruta_video=ruta_src_video,
+                        modo=modo_j,
+                    )
+                segmentos_tr = transcribir_tramo_audio(ruta_src_audio, t_ini, t_fin)
+                ass_gen = generar_subtitulos_ass(segmentos_tr, ruta_ass_tmp) if segmentos_tr else None
+                texto_expandible = formatear_transcripcion_expandible(segmentos_tr, t_ini) if segmentos_tr else ""
                 clip_gen = recortar_clip_retroactivo(
                     ruta_audio=ruta_src_audio,
                     t_inicio=t_ini,
@@ -2899,6 +2908,7 @@ async def main() -> None:
                     ruta_salida=ruta_mp4,
                     ruta_video=ruta_src_video,
                     ruta_imagen_fallback=img_gen,
+                    ruta_ass=ass_gen,
                 )
 
                 rango_str = f"{formatear_mm_ss(t_ini)} → {formatear_mm_ss(t_fin)}"
@@ -2920,10 +2930,23 @@ async def main() -> None:
 
                 solo_descarga = bool(job.get("solo_descarga"))
                 if not solo_descarga:
-                    if img_gen:
-                        enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share if not clip_gen else None)
                     if clip_gen:
                         enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
+                    if texto_expandible:
+                        try:
+                            url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+                            payload_tr = json.dumps({
+                                "chat_id": CHAT_ID,
+                                "text": texto_expandible,
+                                "parse_mode": "HTML",
+                                "disable_web_page_preview": True,
+                            }).encode("utf-8")
+                            urllib.request.urlopen(
+                                urllib.request.Request(url_msg_tr, data=payload_tr, headers={"Content-Type": "application/json"}),
+                                timeout=15,
+                            ).close()
+                        except Exception as e_tr_msg:
+                            print("Nota enviando transcripción expandible:", e_tr_msg)
                 if clip_gen:
                     try:
                         jid = urllib.parse.quote(str(job.get("id") or ""))
@@ -2942,7 +2965,7 @@ async def main() -> None:
             except Exception as e_proc_cap:
                 print("Nota procesando captura viral:", e_proc_cap)
             finally:
-                for tmp_f in (ruta_wav_tmp, ruta_jpg, ruta_mp4):
+                for tmp_f in (ruta_wav_tmp, ruta_jpg, ruta_mp4, ruta_ass_tmp):
                     if tmp_f and os.path.exists(tmp_f):
                         try:
                             os.remove(tmp_f)
@@ -6709,15 +6732,17 @@ async def main() -> None:
         if meditacion_activa_hoy and info_catalogo_hoy:
             med_detalle += f" ({info_catalogo_hoy['tipo']} #{info_catalogo_hoy['numero']}: «{info_catalogo_hoy['titulo']}» | Maestro: {info_catalogo_hoy['maestro']} | Grabado: {info_catalogo_hoy['fecha']})"
 
-        lineas_priv = [
-            "🔐 **REPORTE ADMINISTRATIVO DETALLADO (SOLO DUEÑO)**",
-            f"📅 Fecha: {fecha_hoy} | ⏰ {inicio_llamada.strftime('%I:%M:%S %p')} – {fin_llamada.strftime('%I:%M:%S %p')}",
-            f"⏱️ Duración total: {duracion_reunion_minutos} minutos (Motivo cierre: {motivo_cierre})",
-            f"🧘 Meditación/Mensaje reproducido: {med_detalle}",
-            f"👥 Total que entraron: {len(participantes)} | ✅ Válidos: {len(asistentes_validos)} | ⚠️ Fugaces: {len(visitas_fugaces)}\n",
-            "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬",
-            "📋 **DESGLOSE INDIVIDUAL DE ASISTENTES:**",
-        ]
+        import html as _html_escape
+
+        encabezado_priv = "\n".join([
+            "🔐 <b>REPORTE ADMINISTRATIVO DETALLADO (SOLO DUEÑO)</b>",
+            f"📅 Fecha: {_html_escape.escape(str(fecha_hoy))} | ⏰ {inicio_llamada.strftime('%I:%M:%S %p')} – {fin_llamada.strftime('%I:%M:%S %p')}",
+            f"⏱️ Duración total: {duracion_reunion_minutos} minutos (Motivo cierre: {_html_escape.escape(str(motivo_cierre))})",
+            f"🧘 Meditación/Mensaje reproducido: {_html_escape.escape(str(med_detalle))}",
+            f"👥 Total que entraron: {len(participantes)} | ✅ Válidos: {len(asistentes_validos)} | ⚠️ Fugaces: {len(visitas_fugaces)}",
+        ])
+
+        detalle_lineas = ["📋 DESGLOSE INDIVIDUAL DE ASISTENTES (toca para expandir):"]
         for i, p in enumerate(asistentes_validos, start=1):
             tag = f"@{p['username']}" if p['username'] else "Sin alias"
             seg_hablo = p.get("segundos_hablando", 0.0)
@@ -6730,15 +6755,14 @@ async def main() -> None:
             med_txt = " | 🧘 Asistió a meditación" if p.get("meditacion_completada") else ""
             u_info = usuarios_db.get(str(p["id"]), {})
             meds_txt = ", ".join(u_info.get("medallas", [])) or "Ninguna"
-            caidas_tag = ""
             if p.get("reconexiones", 0) >= 2:
                 caidas_tag = " [⚠️ Celular/Red del usuario]" if not hubo_caida_masiva_sala else " [⚡ Telegram global]"
             elif p.get("reconexiones", 0) == 1:
                 caidas_tag = " [Estable]"
             else:
                 caidas_tag = " [100% fluido]"
-            lineas_priv.append(
-                f"{i}. **{p['nombre']}** (ID: `{p['id']}` | {tag})\n"
+            detalle_lineas.append(
+                f"{i}. {p['nombre']} (ID: {p['id']} | {tag})\n"
                 f"   • Conexión: {p['primera_entrada'].strftime('%I:%M:%S %p')} ➔ {p['ultima_salida'].strftime('%I:%M:%S %p')}\n"
                 f"   • Permanencia: {p['minutos']} min ({p['porcentaje']}%) | Caídas: {p['reconexiones']}{caidas_tag}\n"
                 f"   • Micrófono: {mic}{med_txt} | Hoy: +{p['pts_hoy']} pts (Mes: {p['pts_mes']} | Histórico: {p['pts_totales']})\n"
@@ -6746,17 +6770,40 @@ async def main() -> None:
             )
 
         if visitas_fugaces:
-            lineas_priv.append("\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬")
-            lineas_priv.append(f"⚠️ **VISITAS FUGACES (<{MIN_MINUTOS_ASISTENCIA} min):**")
+            detalle_lineas.append(f"\n⚠️ VISITAS FUGACES (<{MIN_MINUTOS_ASISTENCIA} min):")
             for p in visitas_fugaces:
                 tag = f"@{p['username']}" if p['username'] else "Sin alias"
                 caidas_f = f" | Caídas: {p['reconexiones']}" if p.get("reconexiones", 0) else ""
                 seg_hablo = p.get("segundos_hablando", 0.0)
                 voz_f = f" | 🎙️ {round(seg_hablo)}s" if seg_hablo > 0 else ""
-                lineas_priv.append(f"⏳ {p['ultima_salida'].strftime('%I:%M:%S %p')})")
+                detalle_lineas.append(f"• {p.get('nombre', 'Usuario')} ({tag}) · {p['ultima_salida'].strftime('%I:%M:%S %p')}{caidas_f}{voz_f}")
 
-        lineas_priv.append(f"\n📎 Se generó el archivo de auditoría: `{ruta_csv}`")
-        reporte_privado = "\n".join(lineas_priv)
+        pie_csv = f"📎 Archivo de auditoría: <code>{_html_escape.escape(str(ruta_csv))}</code>"
+        bloques_privados = []
+        chunk_actual = []
+        len_actual = 0
+        max_chunk = 3100
+        for linea in detalle_lineas:
+            esc = _html_escape.escape(linea)
+            if chunk_actual and len_actual + len(esc) + 1 > max_chunk:
+                bloques_privados.append("\n".join(chunk_actual))
+                chunk_actual = [esc]
+                len_actual = len(esc)
+            else:
+                chunk_actual.append(esc)
+                len_actual += len(esc) + 1
+        if chunk_actual:
+            bloques_privados.append("\n".join(chunk_actual))
+
+        mensajes_reporte_privado = []
+        for idx_b, cuerpo_b in enumerate(bloques_privados):
+            if idx_b == 0:
+                msg_html = f"{encabezado_priv}\n\n<blockquote expandable>{cuerpo_b}</blockquote>"
+            else:
+                msg_html = f"📋 <b>Desglose de asistentes (parte {idx_b + 1}):</b>\n<blockquote expandable>{cuerpo_b}</blockquote>"
+            if idx_b == len(bloques_privados) - 1:
+                msg_html += f"\n\n{pie_csv}"
+            mensajes_reporte_privado.append(msg_html)
 
         # 7. Generar Resumen con IA (Gemini) y Diarización de Oradores
         oradores_sesion = [
@@ -6902,8 +6949,8 @@ async def main() -> None:
 
         for target_dueno in destinatarios_dueno:
             try:
-                for bloque in dividir_mensaje(reporte_privado):
-                    await client.send_message(target_dueno, bloque)
+                for bloque_html in mensajes_reporte_privado:
+                    await client.send_message(target_dueno, bloque_html, parse_mode="html")
                 print(f"Reporte privado enviado al dueño ({target_dueno}).")
             except Exception as e:
                 print(f"Error enviando reporte privado al dueño ({target_dueno}):", e)
