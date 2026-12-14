@@ -549,11 +549,26 @@ def programar_meditacion_diaria(forzar: bool = False) -> None:
         return
 
     # ── CONTROL ESTRICTO DE PUBLICACIÓN (MÁXIMO 1 VEZ AL DÍA) ──
-    conteo_hoy = obtener_conteo_publicaciones_hoy(fecha_hoy_iso)
-    if not forzar and conteo_hoy >= MAX_PUBLICACIONES_POR_DIA:
-        print(f"ℹ️ [3AM] La tarea de hoy ({fecha_hoy_iso}) ya ha sido publicada {conteo_hoy} veces "
-              f"(límite máximo permitido: {MAX_PUBLICACIONES_POR_DIA}). Omitiendo duplicado.")
-        return
+    with _PUBLICACION_LOCK:
+        conteo_hoy = obtener_conteo_publicaciones_hoy(fecha_hoy_iso)
+        if not forzar and conteo_hoy >= MAX_PUBLICACIONES_POR_DIA:
+            print(f"ℹ️ [3AM] La tarea de hoy ({fecha_hoy_iso}) ya ha sido publicada {conteo_hoy} veces "
+                  f"(límite máximo permitido: {MAX_PUBLICACIONES_POR_DIA}). Omitiendo duplicado.")
+            return
+
+        # Lock atómico por archivo para evitar ejecuciones simultáneas entre procesos
+        lock_file = Path("data") / "meditaciones" / f"pub_lock_{fecha_hoy_iso}.lock"
+        if not forzar:
+            try:
+                lock_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, ahora.isoformat().encode("utf-8"))
+                os.close(fd)
+            except FileExistsError:
+                print(f"ℹ️ [3AM] Lock de publicación activo para {fecha_hoy_iso}. Omitiendo duplicado.")
+                return
+            except Exception as e_lk:
+                print(f"⚠️ Nota creando lock de archivo: {e_lk}")
     
     # ── DETERMINAR SIGUIENTE ITEM ──
     estado = _cargar_estado()
