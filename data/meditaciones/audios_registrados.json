@@ -835,5 +835,21 @@
     "titulo": "Donde nació tonanzin.o la virgen maria",
     "fuente": "YOUTUBE",
     "file_id": null
+  },
+  "MEDITACION_1079": {
+    "numero": 1079,
+    "tipo": "MEDITACION",
+    "titulo": "Queremos que piensen , que todo tiempo llega y todo tiempo pasa",
+    "fecha": "06/27/20",
+    "maestro": "Alan",
+    "detectado_como": "MEDITACION"
+  },
+  "1079": {
+    "numero": 1079,
+    "tipo": "MEDITACION",
+    "titulo": "Queremos que piensen , que todo tiempo llega y todo tiempo pasa",
+    "fecha": "06/27/20",
+    "maestro": "Alan",
+    "detectado_como": "MEDITACION"
   }
 }
