@@ -9,6 +9,7 @@ Incluye:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import wave
 from collections import deque
 from typing import Optional
@@ -358,113 +360,181 @@ def formatear_transcripcion_expandible(segments: list[dict], t_inicio: float) ->
     return f"📝 <b>Texto del clip</b> (toca para expandir):\n<blockquote expandable>{cuerpo}</blockquote>"
 
 
+def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracion: float) -> list[dict]:
+    """Transcribe un tramo de audio usando Gemini 2.5 Flash (fallback cuando no hay faster-whisper local)."""
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return []
+
+    tmp_mp3 = None
+    try:
+        fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3", prefix="tr_gem_")
+        os.close(fd)
+        cmd_mp3 = [
+            fbin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", str(max(0.0, float(t_inicio))),
+            "-t", f"{duracion:.2f}",
+            "-i", ruta_audio,
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+            tmp_mp3,
+        ]
+        res_mp3 = subprocess.run(cmd_mp3, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+        if res_mp3.returncode != 0 or not os.path.exists(tmp_mp3) or os.path.getsize(tmp_mp3) < 512:
+            return []
+
+        with open(tmp_mp3, "rb") as f_m:
+            b64_audio = base64.b64encode(f_m.read()).decode("ascii")
+
+        prompt = (
+            "Transcribe este audio en español con marcas de tiempo precisas relativas al inicio del clip (0.0 segundos). "
+            "Divide en frases cortas de 3 a 8 segundos ideales para subtítulos karaoke. "
+            "Devuelve ÚNICAMENTE un arreglo JSON válido sin markdown ni explicaciones, con este formato exacto: "
+            '[{"start": 0.0, "end": 4.2, "text": "frase transcrita"}]'
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "audio/mp3", "data": b64_audio}},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        modelo = os.environ.get("GEMINI_TRANSCRIBE_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+
+        txt = ""
+        for cand in body.get("candidates") or []:
+            for part in (cand.get("content") or {}).get("parts") or []:
+                if part.get("text"):
+                    txt += part["text"]
+        txt = txt.strip()
+        if txt.startswith("```"):
+            txt = txt.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        data = json.loads(txt)
+        if not isinstance(data, list):
+            return []
+        salida = []
+        for seg in data:
+            if not isinstance(seg, dict):
+                continue
+            t_seg = str(seg.get("text") or "").strip()
+            if not t_seg:
+                continue
+            st = max(0.0, float(seg.get("start", 0.0) or 0.0))
+            en = max(st + 0.3, min(duracion, float(seg.get("end", st + 3.0) or (st + 3.0))))
+            salida.append({"start": round(st, 2), "end": round(en, 2), "text": t_seg})
+        return salida
+    except Exception as e_gem:
+        print(f"[captura_viral] Nota transcribiendo con Gemini: {e_gem}")
+        return []
+    finally:
+        if tmp_mp3 and os.path.exists(tmp_mp3):
+            try:
+                os.remove(tmp_mp3)
+            except Exception:
+                pass
+
+
 def transcribir_tramo_audio(
     ruta_audio: str,
     t_inicio: float,
     t_fin: float,
 ) -> list[dict]:
-    """Extrae el tramo [t_inicio, t_fin] a WAV 16kHz mono y lo transcribe con faster-whisper."""
+    """Extrae el tramo [t_inicio, t_fin] y lo transcribe con faster-whisper local o fallback Gemini."""
     if not ruta_audio or not os.path.exists(ruta_audio):
         return []
     fbin = obtener_ffmpeg_bin()
     if not fbin:
         return []
 
+    duracion = max(1.0, float(t_fin) - float(t_inicio))
     script_whisper = os.environ.get(
         "WHISPER_SCRIPT_PATH",
         r"C:\RADIO3LAVOZDELAMOR999FM\scripts\transcribe_clip.py",
     )
-    if not os.path.exists(script_whisper):
-        return []
-
-    py_whisper = os.environ.get(
-        "WHISPER_PYTHON_BIN",
-        r"C:\RADIO3LAVOZDELAMOR999FM\.venv-whisper\Scripts\python.exe",
-    )
-    if not os.path.exists(py_whisper):
-        py_whisper = sys.executable
-
-    duracion = max(1.0, float(t_fin) - float(t_inicio))
-    tmp_wav = None
-    try:
-        fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_clip_")
-        os.close(fd)
-        cmd_ext = [
-            fbin, "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", str(max(0.0, float(t_inicio))),
-            "-t", f"{duracion:.2f}",
-            "-i", ruta_audio,
-            "-vn", "-ac", "1", "-ar", "16000",
-            tmp_wav,
-        ]
-        res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
-        if res_ext.returncode != 0 or not os.path.exists(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
-            return []
-
-        res_tr = subprocess.run(
-            [py_whisper, script_whisper, tmp_wav],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
+    if os.path.exists(script_whisper):
+        py_whisper = os.environ.get(
+            "WHISPER_PYTHON_BIN",
+            r"C:\RADIO3LAVOZDELAMOR999FM\.venv-whisper\Scripts\python.exe",
         )
-        if res_tr.returncode != 0:
-            return []
-        for line in reversed((res_tr.stdout or "").splitlines()):
-            s = line.strip()
-            if s.startswith("["):
-                data = json.loads(s)
-                if isinstance(data, list):
-                    return data
-                break
-        return []
-    except Exception:
-        return []
-    finally:
-        if tmp_wav and os.path.exists(tmp_wav):
-            try:
-                os.remove(tmp_wav)
-            except Exception:
-                pass
+        if not os.path.exists(py_whisper):
+            py_whisper = sys.executable
+
+        tmp_wav = None
+        try:
+            fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_clip_")
+            os.close(fd)
+            cmd_ext = [
+                fbin, "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", str(max(0.0, float(t_inicio))),
+                "-t", f"{duracion:.2f}",
+                "-i", ruta_audio,
+                "-vn", "-ac", "1", "-ar", "16000",
+                tmp_wav,
+            ]
+            res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+            if res_ext.returncode == 0 and os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) >= 1024:
+                res_tr = subprocess.run(
+                    [py_whisper, script_whisper, tmp_wav],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+                if res_tr.returncode == 0:
+                    for line in reversed((res_tr.stdout or "").splitlines()):
+                        s = line.strip()
+                        if s.startswith("["):
+                            data = json.loads(s)
+                            if isinstance(data, list) and data:
+                                return data
+                            break
+        except Exception as e_wh:
+            print(f"[captura_viral] Nota transcribiendo con faster-whisper: {e_wh}")
+        finally:
+            if tmp_wav and os.path.exists(tmp_wav):
+                try:
+                    os.remove(tmp_wav)
+                except Exception:
+                    pass
+
+    return _transcribir_con_gemini(fbin, ruta_audio, t_inicio, duracion)
 
 
-def recortar_clip_retroactivo(
+def _construir_cmd_recorte(
+    fbin: str,
     ruta_audio: str,
     t_inicio: float,
-    t_fin: float,
+    duracion: float,
     ruta_salida: str,
-    ruta_video: Optional[str] = None,
-    ruta_imagen_fallback: Optional[str] = None,
-    ruta_ass: Optional[str] = None,
-) -> Optional[str]:
-    """Recorta con ffmpeg un clip MP4 del intervalo [t_inicio, t_fin] listo para Telegram/WhatsApp."""
-    if not ruta_audio or not os.path.exists(ruta_audio):
-        return None
-    fbin = obtener_ffmpeg_bin()
-    if not fbin:
-        return None
-
-    duracion = max(1.0, float(t_fin) - float(t_inicio))
-    os.makedirs(os.path.dirname(os.path.abspath(ruta_salida)), exist_ok=True)
-
-    visual_src = ruta_video if (ruta_video and os.path.exists(ruta_video)) else ruta_imagen_fallback
-    ass_filter = ""
-    if ruta_ass and os.path.exists(ruta_ass):
-        ass_esc = ruta_ass.replace("\\", "/")
-        if len(ass_esc) >= 2 and ass_esc[1] == ":":
-            ass_esc = ass_esc[0] + "\\:" + ass_esc[2:]
-        ass_filter = f",ass='{ass_esc}'"
-
-    cmd = [fbin, "-y"]
-
+    visual_src: Optional[str],
+    ass_filter: str,
+) -> list[str]:
+    cmd = [fbin, "-y", "-hide_banner", "-loglevel", "error"]
     if visual_src and os.path.exists(visual_src):
         ext = os.path.splitext(visual_src)[1].lower()
         if ext in (".jpg", ".jpeg", ".png", ".webp"):
             cmd.extend(["-loop", "1", "-i", visual_src])
         else:
-            cmd.extend(["-stream_loop", "-1", "-ss", str(max(0.0, t_inicio)), "-i", visual_src])
+            # IMPORTANTE: NO usar -ss antes de -i en un video de carátula corto en bucle,
+            # porque buscar más allá de su duración produce 0 frames y falla el recorte.
+            cmd.extend(["-stream_loop", "-1", "-i", visual_src])
         cmd.extend(["-ss", str(max(0.0, t_inicio)), "-i", ruta_audio])
         cmd.extend(
             [
@@ -495,7 +565,6 @@ def recortar_clip_retroactivo(
             ]
         )
     else:
-        # Sin visual: generar color sólido negro 1280x720
         cmd.extend(["-f", "lavfi", "-i", "color=c=0x0e1224:s=1280x720:r=15"])
         cmd.extend(["-ss", str(max(0.0, t_inicio)), "-i", ruta_audio])
         cmd.extend(
@@ -521,11 +590,50 @@ def recortar_clip_retroactivo(
                 ruta_salida,
             ]
         )
+    return cmd
 
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
-        if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
-            return ruta_salida
+
+def recortar_clip_retroactivo(
+    ruta_audio: str,
+    t_inicio: float,
+    t_fin: float,
+    ruta_salida: str,
+    ruta_video: Optional[str] = None,
+    ruta_imagen_fallback: Optional[str] = None,
+    ruta_ass: Optional[str] = None,
+) -> Optional[str]:
+    """Recorta con ffmpeg un clip MP4 del intervalo [t_inicio, t_fin] listo para Telegram/WhatsApp."""
+    if not ruta_audio or not os.path.exists(ruta_audio):
         return None
-    except Exception:
+    fbin = obtener_ffmpeg_bin()
+    if not fbin:
         return None
+
+    duracion = max(1.0, float(t_fin) - float(t_inicio))
+    os.makedirs(os.path.dirname(os.path.abspath(ruta_salida)), exist_ok=True)
+
+    visual_src = ruta_video if (ruta_video and os.path.exists(ruta_video)) else ruta_imagen_fallback
+    ass_filter = ""
+    if ruta_ass and os.path.exists(ruta_ass):
+        ass_esc = ruta_ass.replace("\\", "/")
+        if len(ass_esc) >= 2 and ass_esc[1] == ":":
+            ass_esc = ass_esc[0] + "\\:" + ass_esc[2:]
+        ass_filter = f",ass='{ass_esc}'"
+
+    intentos = [(visual_src, ass_filter)]
+    if ass_filter:
+        intentos.append((visual_src, ""))
+    if visual_src:
+        intentos.append((None, ""))
+
+    for idx, (v_src, a_flt) in enumerate(intentos, start=1):
+        cmd = _construir_cmd_recorte(fbin, ruta_audio, t_inicio, duracion, ruta_salida, v_src, a_flt)
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+            if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
+                return ruta_salida
+            err_txt = (res.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+            print(f"[captura_viral] FFmpeg intento {idx}/{len(intentos)} falló (rc={res.returncode}): {err_txt}")
+        except Exception as e_ff:
+            print(f"[captura_viral] Excepción FFmpeg intento {idx}/{len(intentos)}: {e_ff}")
+    return None

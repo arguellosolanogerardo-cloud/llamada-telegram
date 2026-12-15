@@ -2901,6 +2901,11 @@ async def main() -> None:
                 segmentos_tr = transcribir_tramo_audio(ruta_src_audio, t_ini, t_fin)
                 ass_gen = generar_subtitulos_ass(segmentos_tr, ruta_ass_tmp) if segmentos_tr else None
                 texto_expandible = formatear_transcripcion_expandible(segmentos_tr, t_ini) if segmentos_tr else ""
+                print(
+                    f"🎬 Generando clip viral: tramo={t_ini:.1f}s→{t_fin:.1f}s "
+                    f"video={os.path.basename(ruta_src_video) if ruta_src_video else 'fallback'} "
+                    f"segmentos_tr={len(segmentos_tr)} ass={'sí' if ass_gen else 'no'}"
+                )
                 clip_gen = recortar_clip_retroactivo(
                     ruta_audio=ruta_src_audio,
                     t_inicio=t_ini,
@@ -2910,6 +2915,8 @@ async def main() -> None:
                     ruta_imagen_fallback=img_gen,
                     ruta_ass=ass_gen,
                 )
+                if not clip_gen:
+                    print(f"⚠️ No se pudo generar el clip MP4 para {titulo_j} ({t_ini:.1f}s→{t_fin:.1f}s).")
 
                 rango_str = f"{formatear_mm_ss(t_ini)} → {formatear_mm_ss(t_fin)}"
                 caption = (
