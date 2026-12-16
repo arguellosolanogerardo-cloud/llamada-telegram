@@ -405,39 +405,55 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
                 "responseMimeType": "application/json",
             },
         }
-        modelo = os.environ.get("GEMINI_TRANSCRIBE_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        modelo_env = (os.environ.get("GEMINI_TRANSCRIBE_MODEL") or "").strip()
+        modelos_candidatos = []
+        for m in [modelo_env, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
+            if m and m not in modelos_candidatos:
+                modelos_candidatos.append(m)
 
-        txt = ""
-        for cand in body.get("candidates") or []:
-            for part in (cand.get("content") or {}).get("parts") or []:
-                if part.get("text"):
-                    txt += part["text"]
-        txt = txt.strip()
-        if txt.startswith("```"):
-            txt = txt.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-        data = json.loads(txt)
-        if not isinstance(data, list):
-            return []
-        salida = []
-        for seg in data:
-            if not isinstance(seg, dict):
-                continue
-            t_seg = str(seg.get("text") or "").strip()
-            if not t_seg:
-                continue
-            st = max(0.0, float(seg.get("start", 0.0) or 0.0))
-            en = max(st + 0.3, min(duracion, float(seg.get("end", st + 3.0) or (st + 3.0))))
-            salida.append({"start": round(st, 2), "end": round(en, 2), "text": t_seg})
-        return salida
+        last_err = None
+        for modelo in modelos_candidatos:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+
+                txt = ""
+                for cand in body.get("candidates") or []:
+                    for part in (cand.get("content") or {}).get("parts") or []:
+                        if part.get("text"):
+                            txt += part["text"]
+                txt = txt.strip()
+                if txt.startswith("```"):
+                    txt = txt.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+                data = json.loads(txt)
+                if not isinstance(data, list):
+                    continue
+                salida = []
+                for seg in data:
+                    if not isinstance(seg, dict):
+                        continue
+                    t_seg = str(seg.get("text") or "").strip()
+                    if not t_seg:
+                        continue
+                    st = max(0.0, float(seg.get("start", 0.0) or 0.0))
+                    en = max(st + 0.3, min(duracion, float(seg.get("end", st + 3.0) or (st + 3.0))))
+                    salida.append({"start": round(st, 2), "end": round(en, 2), "text": t_seg})
+                if salida:
+                    print(f"[captura_viral] Transcripción exitosa vía Gemini ({modelo}): {len(salida)} segmentos.")
+                    return salida
+            except Exception as e_m:
+                last_err = e_m
+                print(f"[captura_viral] Gemini ({modelo}) falló: {e_m}")
+        if last_err:
+            print(f"[captura_viral] Todos los modelos Gemini fallaron: {last_err}")
+        return []
     except Exception as e_gem:
         print(f"[captura_viral] Nota transcribiendo con Gemini: {e_gem}")
         return []
@@ -449,12 +465,73 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
                 pass
 
 
+_WHISPER_MODEL_CACHE = None
+
+
+def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio: float, duracion: float) -> list[dict]:
+    """Transcribe localmente en Python usando faster-whisper (funciona en Linux/GitHub Actions y Windows)."""
+    global _WHISPER_MODEL_CACHE
+    try:
+        from faster_whisper import WhisperModel
+    except Exception:
+        return []
+
+    tmp_wav = None
+    try:
+        fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_fw_")
+        os.close(fd)
+        cmd_ext = [
+            fbin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", str(max(0.0, float(t_inicio))),
+            "-t", f"{duracion:.2f}",
+            "-i", ruta_audio,
+            "-vn", "-ac", "1", "-ar", "16000",
+            tmp_wav,
+        ]
+        res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+        if res_ext.returncode != 0 or not os.path.exists(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
+            return []
+
+        if _WHISPER_MODEL_CACHE is None:
+            model_name = (os.environ.get("WHISPER_MODEL") or "base").strip() or "base"
+            _WHISPER_MODEL_CACHE = WhisperModel(model_name, device="cpu", compute_type="int8")
+
+        segments_iter, _ = _WHISPER_MODEL_CACHE.transcribe(
+            tmp_wav,
+            language="es",
+            vad_filter=True,
+            beam_size=1,
+        )
+        salida = []
+        for seg in segments_iter:
+            txt = (getattr(seg, "text", "") or "").strip()
+            if not txt:
+                continue
+            st = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+            en = max(st + 0.3, min(duracion, float(getattr(seg, "end", st + 3.0) or (st + 3.0))))
+            salida.append({"start": round(st, 2), "end": round(en, 2), "text": txt})
+        if salida:
+            print(f"[captura_viral] Transcripción exitosa vía faster-whisper local: {len(salida)} segmentos.")
+        return salida
+    except Exception as e_fw:
+        print(f"[captura_viral] faster-whisper directo falló: {e_fw}")
+        return []
+    finally:
+        if tmp_wav and os.path.exists(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+
+
 def transcribir_tramo_audio(
     ruta_audio: str,
     t_inicio: float,
     t_fin: float,
 ) -> list[dict]:
-    """Extrae el tramo [t_inicio, t_fin] y lo transcribe con faster-whisper local o fallback Gemini."""
+    """Extrae el tramo [t_inicio, t_fin] y lo transcribe con cadena robusta:
+    1) Script externo Windows (si existe) -> 2) faster-whisper local Python -> 3) Gemini multi-modelo.
+    """
     if not ruta_audio or not os.path.exists(ruta_audio):
         return []
     fbin = obtener_ffmpeg_bin()
@@ -514,6 +591,12 @@ def transcribir_tramo_audio(
                 except Exception:
                     pass
 
+    # Nivel 2: faster-whisper directo en Python (sin depender de API ni rutas Windows)
+    segs_fw = _transcribir_con_faster_whisper_directo(fbin, ruta_audio, t_inicio, duracion)
+    if segs_fw:
+        return segs_fw
+
+    # Nivel 3: Respaldo en la nube vía Gemini multi-modelo
     return _transcribir_con_gemini(fbin, ruta_audio, t_inicio, duracion)
 
 
