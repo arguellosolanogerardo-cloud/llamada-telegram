@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import threading
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -26,6 +27,7 @@ LOG_FILE = DATA_DIR / "reproducciones_log.json"
 STATE_FILE = DATA_DIR / "state_meditaciones.json"
 HISTORIAL_PUB_FILE = DATA_DIR / "registro_publicaciones_3am.json"
 MAX_PUBLICACIONES_POR_DIA = 1
+_PUBLICACION_LOCK = threading.Lock()
 _SCHEDULER_INSTANCE = None
 _GH_HISTORIAL_CACHE = {"ts": 0.0, "data": {}}
 GITHUB_REPO = "arguellosolanogerardo-cloud/llamada-telegram"
