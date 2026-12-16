@@ -1,9 +1,7 @@
 name: Keep-Alive y Sondeo Radar Render
 
 on:
-  schedule:
-    # Ejecuta cada 10 minutos para mantener Render despierto y verificar canales
-    - cron: "*/10 * * * *"
+  # Schedule desactivado: reemplazado por cron-job.org (GET https://bot-meditaciones.onrender.com/radar cada 10 min)
   workflow_dispatch:
 
 jobs:

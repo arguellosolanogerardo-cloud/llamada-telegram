@@ -1,11 +1,7 @@
 name: Tarea Diaria 3 AM (Publicación y Respaldo)
 
 on:
-  schedule:
-    # 08:00 UTC = 03:00 AM Colombia (UTC-5)
-    - cron: "0 8 * * *"
-    # Reintento de respaldo a las 08:15 UTC = 03:15 AM Colombia (UTC-5)
-    - cron: "15 8 * * *"
+  # Schedule desactivado: reemplazado por cron-job.org vía workflow_dispatch (3:00 AM y 3:15 AM Colombia)
   workflow_dispatch:
     inputs:
       forzar:
