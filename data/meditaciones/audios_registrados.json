@@ -863,5 +863,21 @@
     "titulo": "Revelaré el misterio de tonantzin",
     "fuente": "YOUTUBE",
     "file_id": null
+  },
+  "MEDITACION_1076": {
+    "numero": 1076,
+    "tipo": "MEDITACION",
+    "titulo": "En este momento de crisis ,les pedimos que piensen con cordura",
+    "fecha": "06/12/20",
+    "maestro": "Aliestro",
+    "detectado_como": "MEDITACION"
+  },
+  "1076": {
+    "numero": 1076,
+    "tipo": "MEDITACION",
+    "titulo": "En este momento de crisis ,les pedimos que piensen con cordura",
+    "fecha": "06/12/20",
+    "maestro": "Aliestro",
+    "detectado_como": "MEDITACION"
   }
 }
