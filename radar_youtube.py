@@ -60,15 +60,37 @@ def cargar_vistos() -> list:
             print("Nota leyendo radar_vistos local:", e)
 
     remotos = []
-    try:
-        url_nocache = f"{GITHUB_RAW_VISTOS}?t={int(time.time() // 60)}"
-        req = urllib.request.Request(url_nocache, headers={"User-Agent": "BotRadarYouTube"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, list):
-                remotos = [str(x) for x in data]
-    except Exception:
-        pass
+    # Si hay GITHUB_TOKEN, leer directo de la API de GitHub (sin caché CDN de 5 min de raw.githubusercontent)
+    gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if gh_token:
+        try:
+            import base64
+            api_url = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/contents/data/radar_vistos.json"
+            req_api = urllib.request.Request(api_url, headers={
+                "Authorization": f"Bearer {gh_token}",
+                "Accept": "application/vnd.github.v3+json",
+                "User-Agent": "BotRadarYouTube"
+            })
+            with urllib.request.urlopen(req_api, timeout=5) as resp:
+                api_data = json.loads(resp.read().decode("utf-8"))
+                raw_b64 = api_data.get("content", "")
+                if raw_b64:
+                    parsed = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                    if isinstance(parsed, list):
+                        remotos = [str(x) for x in parsed]
+        except Exception:
+            pass
+
+    if not remotos:
+        try:
+            url_nocache = f"{GITHUB_RAW_VISTOS}?t={int(time.time() // 60)}"
+            req = urllib.request.Request(url_nocache, headers={"User-Agent": "BotRadarYouTube"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, list):
+                    remotos = [str(x) for x in data]
+        except Exception:
+            pass
 
     combinados = list(locales)
     nuevo_remoto = False
@@ -495,7 +517,7 @@ def es_programado_futuro(pub_txt: str) -> bool:
 
 
 def es_antiguo_explicito(pub_txt: str) -> bool:
-    """Evalúa si el texto de tiempo indica explícitamente que el video tiene más de 2 horas (días, semanas, meses, años o > 2h)."""
+    """Evalúa si el texto de tiempo indica explícitamente que el video tiene más de 24 horas (días, semanas, meses, años o > 24h)."""
     if not pub_txt:
         return False
     txt = pub_txt.lower().strip()
@@ -512,13 +534,13 @@ def es_antiguo_explicito(pub_txt: str) -> bool:
         return True
     m_horas = re.search(r'(?:hace\s*|streamed\s*)?(\d+)\s*(?:hora|horas|hour|hours|h|hr|hrs)\b', txt)
     if m_horas:
-        return int(m_horas.group(1)) > 2
+        return int(m_horas.group(1)) > 24
     return False
 
 
 def evaluar_recencia_texto(pub_txt: str) -> bool:
     """Evalúa de forma robusta si un texto relativo de tiempo (en español o inglés)
-    corresponde a una publicación reciente (dentro de las últimas 2 horas)."""
+    corresponde a una publicación reciente (dentro de las últimas 24 horas)."""
     if not pub_txt:
         return False
     txt = pub_txt.lower().strip()
@@ -533,11 +555,11 @@ def evaluar_recencia_texto(pub_txt: str) -> bool:
     if any(w in txt for w in inmediatos) or re.search(r'\b\d+\s*(?:s|sec|seg|m|min)\b', txt):
         return True
 
-    # Horas: "hace 1 hora", "hace 2 horas", "hace 1 h", "1 hour ago", "1h ago", "streamed 1 hr ago"
+    # Horas: "hace 1 hora", "hace 8 horas", "hace 1 h", "1 hour ago", "1h ago", "streamed 1 hr ago"
     m_horas = re.search(r'(?:hace\s*|streamed\s*)?(\d+)\s*(?:hora|horas|hour|hours|h|hr|hrs)\b', txt)
     if m_horas:
         horas = int(m_horas.group(1))
-        return horas <= 2
+        return horas <= 24
 
     return False
 
@@ -627,18 +649,9 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                         nuevos_vistos.append(vid)
                         continue
 
-                    # En arranque del bot (deploy/reinicio en Render con rolling deployment):
-                    # El contenedor saliente ya estuvo vigilando y anunciando videos en tiempo real.
-                    # Sincronizar en silencio los videos existentes en el feed para blindar contra anuncios duplicados.
-                    if es_arranque:
-                        with _MEMORIA_LOCK:
-                            _VIDEOS_VISTOS_MEMORIA.add(vid)
-                        nuevos_vistos.append(vid)
-                        continue
-
-                    # Si ya se anunció un video de este canal en este ciclo, registrar el resto en silencio
+                    # Si ya se anunciaron 2 videos de este canal en este ciclo, registrar el resto en silencio
                     # para evitar ráfagas o spam por subidas por lotes o archivos históricos
-                    if anunciados_canal >= 1:
+                    if anunciados_canal >= 2:
                         with _MEMORIA_LOCK:
                             _VIDEOS_VISTOS_MEMORIA.add(vid)
                         nuevos_vistos.append(vid)
@@ -649,9 +662,10 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                         continue
 
                     # Criterio robusto de novedad:
-                    # En operación normal: máximo 2 horas (7200s).
-                    # En arranque (deploy/reinicio Render): máximo 5 minutos (300s) para evitar re-anunciar videos ya emitidos antes del deploy.
-                    limite_seg = 7200  # 2 horas de ventana de novedad constante
+                    # Ventana de 24 horas (86400s) tanto en arranque como en operación normal.
+                    # Así, si Render estuvo dormido o se redeployó después de publicarse un video,
+                    # al despertar lo detectará y anunciará en lugar de tragarlo en silencio.
+                    limite_seg = 86400  # 24 horas de ventana de novedad constante
                     es_reciente = False
                     if dt_pub:
                         segundos = (ahora_utc - dt_pub).total_seconds()
