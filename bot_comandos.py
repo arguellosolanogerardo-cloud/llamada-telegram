@@ -3673,8 +3673,8 @@ def escuchar_comandos() -> None:
             try:
                 ahora = datetime.now(tz_col)
                 minutos = ahora.hour * 60 + ahora.minute
-                # Ventana estricta: 7:26 PM - 7:28 PM (máximo 2 min de tolerancia, evita avisos tardíos tras reinicio)
-                en_ventana = (19 * 60 + 26) <= minutos <= (19 * 60 + 28)
+                # Ventana: 7:26 PM - 7:45 PM (si Render despierta tarde por ping cada 10 min, aún alcanza antes de las 7:56 PM)
+                en_ventana = (19 * 60 + 26) <= minutos <= (19 * 60 + 45)
                 ya_enviado = (
                     _FECHA_ULTIMO_AVISO_AUTO == ahora.strftime("%Y-%m-%d")
                     or _cargar_fecha_ultimo_aviso() == ahora.strftime("%Y-%m-%d")
