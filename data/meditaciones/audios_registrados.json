@@ -879,5 +879,21 @@
     "fecha": "06/12/20",
     "maestro": "Aliestro",
     "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1075": {
+    "numero": 1075,
+    "tipo": "MEDITACION",
+    "titulo": "Todo aquel que logre el equilibrio Amando, recibira el premio de ayudarnos",
+    "fecha": "06/09/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "1075": {
+    "numero": 1075,
+    "tipo": "MEDITACION",
+    "titulo": "Todo aquel que logre el equilibrio Amando, recibira el premio de ayudarnos",
+    "fecha": "06/09/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
   }
 }
