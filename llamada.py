@@ -2940,6 +2940,7 @@ async def main() -> None:
                     if clip_gen:
                         enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
                     if texto_expandible:
+                        enviado_tr = False
                         try:
                             url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
                             payload_tr = json.dumps({
@@ -2952,8 +2953,27 @@ async def main() -> None:
                                 urllib.request.Request(url_msg_tr, data=payload_tr, headers={"Content-Type": "application/json"}),
                                 timeout=15,
                             ).close()
+                            enviado_tr = True
                         except Exception as e_tr_msg:
-                            print("Nota enviando transcripción expandible:", e_tr_msg)
+                            print("Nota enviando transcripción expandible HTML:", e_tr_msg)
+                        if not enviado_tr:
+                            try:
+                                import html as _html_tr
+                                import re as _re_tr
+                                texto_plano = _re_tr.sub(r"<[^>]+>", "", texto_expandible)
+                                texto_plano = _html_tr.unescape(texto_plano)[:4000]
+                                url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+                                payload_tr_plain = json.dumps({
+                                    "chat_id": CHAT_ID,
+                                    "text": texto_plano,
+                                    "disable_web_page_preview": True,
+                                }).encode("utf-8")
+                                urllib.request.urlopen(
+                                    urllib.request.Request(url_msg_tr, data=payload_tr_plain, headers={"Content-Type": "application/json"}),
+                                    timeout=15,
+                                ).close()
+                            except Exception as e_tr_plain:
+                                print("Nota enviando transcripción texto plano:", e_tr_plain)
                 if clip_gen:
                     try:
                         jid = urllib.parse.quote(str(job.get("id") or ""))

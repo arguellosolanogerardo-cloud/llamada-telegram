@@ -304,10 +304,116 @@ def _formatear_tiempo_ass(segundos: float) -> str:
     return f"{h}:{m:02d}:{r:02d}.{cs:02d}"
 
 
+def _dividir_segmentos_karaoke(segments: list[dict], max_palabras: int = 8) -> list[dict]:
+    """Divide segmentos largos en frases cortas ideales para subtítulos karaoke."""
+    salida: list[dict] = []
+    for seg in segments or []:
+        txt = str(seg.get("text") or "").strip()
+        if not txt:
+            continue
+        st = max(0.0, float(seg.get("start", 0.0) or 0.0))
+        en = max(st + 0.3, float(seg.get("end", st + 3.0) or (st + 3.0)))
+        words = seg.get("words")
+        if isinstance(words, list) and words:
+            clean_words = []
+            for w in words:
+                if not isinstance(w, dict):
+                    continue
+                wt = str(w.get("word") or w.get("text") or "").strip()
+                if not wt:
+                    continue
+                ws = max(0.0, float(w.get("start", st) or st))
+                we = max(ws + 0.05, float(w.get("end", ws + 0.25) or (ws + 0.25)))
+                clean_words.append({"word": wt, "start": round(ws, 2), "end": round(we, 2)})
+            if clean_words:
+                for i in range(0, len(clean_words), max_palabras):
+                    chunk = clean_words[i : i + max_palabras]
+                    salida.append({
+                        "start": chunk[0]["start"],
+                        "end": max(chunk[0]["start"] + 0.3, chunk[-1]["end"]),
+                        "text": " ".join(c["word"] for c in chunk),
+                        "words": chunk,
+                    })
+                continue
+
+        partes = txt.split()
+        if len(partes) <= max_palabras:
+            salida.append({"start": round(st, 2), "end": round(en, 2), "text": txt})
+        else:
+            total_chars = max(1, sum(len(p) for p in partes))
+            cursor = st
+            dur_total = max(0.3, en - st)
+            for i in range(0, len(partes), max_palabras):
+                chunk = partes[i : i + max_palabras]
+                chunk_chars = max(1, sum(len(p) for p in chunk))
+                chunk_dur = dur_total * (chunk_chars / total_chars)
+                c_end = min(en, cursor + max(0.3, chunk_dur))
+                salida.append({
+                    "start": round(cursor, 2),
+                    "end": round(max(cursor + 0.3, c_end), 2),
+                    "text": " ".join(chunk),
+                })
+                cursor = c_end
+    return salida
+
+
+def _construir_texto_karaoke_ass(seg: dict) -> str:
+    """Construye el texto ASS con etiquetas \\kf palabra por palabra para efecto karaoke real."""
+    clean = (
+        str(seg.get("text") or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("{", "")
+        .replace("}", "")
+        .strip()
+    )
+    if not clean:
+        return ""
+
+    st = max(0.0, float(seg.get("start", 0.0) or 0.0))
+    en = max(st + 0.3, float(seg.get("end", st + 3.0) or (st + 3.0)))
+    words = seg.get("words")
+
+    if isinstance(words, list) and words:
+        partes_k = []
+        for w in words:
+            wt = (
+                str(w.get("word") or w.get("text") or "")
+                .replace("\r", "")
+                .replace("\n", "")
+                .replace("{", "")
+                .replace("}", "")
+                .strip()
+            )
+            if not wt:
+                continue
+            ws = float(w.get("start", st) or st)
+            we = float(w.get("end", ws + 0.25) or (ws + 0.25))
+            cs = max(8, int(round(max(0.08, we - ws) * 100)))
+            partes_k.append(f"{{\\kf{cs}}}{wt}")
+        if partes_k:
+            return " ".join(partes_k)
+
+    # Distribución proporcional por longitud de palabra cuando no hay timestamps por palabra
+    palabras = clean.split()
+    total_cs = max(30, int(round((en - st) * 100)))
+    total_chars = max(1, sum(len(p) for p in palabras))
+    partes_k = []
+    for p in palabras:
+        cs = max(8, int(round(total_cs * (len(p) / total_chars))))
+        partes_k.append(f"{{\\kf{cs}}}{p}")
+    return " ".join(partes_k)
+
+
 def generar_subtitulos_ass(segments: list[dict], ruta_ass: str) -> Optional[str]:
-    """Genera un archivo .ass con estilo karaoke en la franja inferior."""
+    """Genera un archivo .ass con efecto karaoke real (\\kf) en zona segura inferior."""
     if not segments:
         return None
+    segs_karaoke = _dividir_segmentos_karaoke(segments, max_palabras=8)
+    if not segs_karaoke:
+        return None
+
+    fuente_ass = "Arial" if os.name == "nt" else "DejaVu Sans"
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -317,19 +423,19 @@ def generar_subtitulos_ass(segments: list[dict], ruta_ass: str) -> Optional[str]
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Karaoke,Arial,44,&H0066E0FF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,3,1,2,60,60,70,1",
+        f"Style: Karaoke,{fuente_ass},42,&H0000F2FF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,3,2,2,60,60,110,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     count = 0
-    for seg in segments:
-        clean = str(seg.get("text") or "").replace("\r", " ").replace("\n", " ").replace("{", "").replace("}", "").strip()
-        if not clean:
+    for seg in segs_karaoke:
+        karaoke_txt = _construir_texto_karaoke_ass(seg)
+        if not karaoke_txt:
             continue
         t_s = _formatear_tiempo_ass(float(seg.get("start", 0.0)))
         t_e = _formatear_tiempo_ass(float(seg.get("end", 0.0)))
-        lines.append(f"Dialogue: 1,{t_s},{t_e},Karaoke,,0,0,0,,{clean}")
+        lines.append(f"Dialogue: 1,{t_s},{t_e},Karaoke,,0,0,0,,{karaoke_txt}")
         count += 1
     if count == 0:
         return None
@@ -407,7 +513,7 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
         }
         modelo_env = (os.environ.get("GEMINI_TRANSCRIBE_MODEL") or "").strip()
         modelos_candidatos = []
-        for m in [modelo_env, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
+        for m in [modelo_env, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
             if m and m not in modelos_candidatos:
                 modelos_candidatos.append(m)
 
@@ -432,7 +538,25 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
                 txt = txt.strip()
                 if txt.startswith("```"):
                     txt = txt.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-                data = json.loads(txt)
+                try:
+                    data = json.loads(txt)
+                except Exception:
+                    ini_arr = txt.find("[")
+                    fin_arr = txt.rfind("]")
+                    if ini_arr != -1 and fin_arr > ini_arr:
+                        data = json.loads(txt[ini_arr : fin_arr + 1])
+                    else:
+                        continue
+                if isinstance(data, dict):
+                    for key_cand in ("segments", "transcripcion", "transcription", "subtitles", "items", "data"):
+                        if isinstance(data.get(key_cand), list):
+                            data = data[key_cand]
+                            break
+                    else:
+                        for v in data.values():
+                            if isinstance(v, list):
+                                data = v
+                                break
                 if not isinstance(data, list):
                     continue
                 salida = []
@@ -493,23 +617,65 @@ def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio
             return []
 
         if _WHISPER_MODEL_CACHE is None:
-            model_name = (os.environ.get("WHISPER_MODEL") or "base").strip() or "base"
-            _WHISPER_MODEL_CACHE = WhisperModel(model_name, device="cpu", compute_type="int8")
+            model_pref = (os.environ.get("WHISPER_MODEL") or "base").strip() or "base"
+            modelos_fw = [model_pref] if model_pref == "tiny" else [model_pref, "tiny"]
+            for m_fw in modelos_fw:
+                for c_type in ("int8", "float32"):
+                    try:
+                        _WHISPER_MODEL_CACHE = WhisperModel(m_fw, device="cpu", compute_type=c_type)
+                        print(f"[captura_viral] Modelo faster-whisper cargado: {m_fw} ({c_type})")
+                        break
+                    except Exception as e_load:
+                        print(f"[captura_viral] No se pudo cargar faster-whisper {m_fw}/{c_type}: {e_load}")
+                if _WHISPER_MODEL_CACHE is not None:
+                    break
+            if _WHISPER_MODEL_CACHE is None:
+                return []
 
-        segments_iter, _ = _WHISPER_MODEL_CACHE.transcribe(
-            tmp_wav,
-            language="es",
-            vad_filter=True,
-            beam_size=1,
-        )
-        salida = []
-        for seg in segments_iter:
-            txt = (getattr(seg, "text", "") or "").strip()
-            if not txt:
-                continue
-            st = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
-            en = max(st + 0.3, min(duracion, float(getattr(seg, "end", st + 3.0) or (st + 3.0))))
-            salida.append({"start": round(st, 2), "end": round(en, 2), "text": txt})
+        def _ejecutar_fw(usar_vad: bool) -> list[dict]:
+            kwargs = {
+                "language": "es",
+                "vad_filter": usar_vad,
+                "beam_size": 1,
+                "word_timestamps": True,
+            }
+            if usar_vad:
+                kwargs["vad_parameters"] = {"min_silence_duration_ms": 500, "threshold": 0.3}
+            segments_iter, _ = _WHISPER_MODEL_CACHE.transcribe(tmp_wav, **kwargs)
+            res_list = []
+            for seg in segments_iter:
+                txt = (getattr(seg, "text", "") or "").strip()
+                if not txt:
+                    continue
+                st = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+                en = max(st + 0.3, min(duracion, float(getattr(seg, "end", st + 3.0) or (st + 3.0))))
+                item: dict = {"start": round(st, 2), "end": round(en, 2), "text": txt}
+                seg_words = getattr(seg, "words", None)
+                if seg_words:
+                    w_list = []
+                    for w in seg_words:
+                        wt = (getattr(w, "word", "") or "").strip()
+                        if not wt:
+                            continue
+                        ws = max(0.0, float(getattr(w, "start", st) or st))
+                        we = max(ws + 0.05, min(duracion, float(getattr(w, "end", ws + 0.25) or (ws + 0.25))))
+                        w_list.append({"word": wt, "start": round(ws, 2), "end": round(we, 2)})
+                    if w_list:
+                        item["words"] = w_list
+                res_list.append(item)
+            return res_list
+
+        salida: list[dict] = []
+        try:
+            salida = _ejecutar_fw(usar_vad=True)
+        except Exception as e_vad:
+            print(f"[captura_viral] faster-whisper con VAD falló ({e_vad}); reintentando sin VAD...")
+            salida = []
+
+        if not salida:
+            print("[captura_viral] faster-whisper sin resultados con VAD; reintentando con vad_filter=False...")
+            salida = _ejecutar_fw(usar_vad=False)
+
         if salida:
             print(f"[captura_viral] Transcripción exitosa vía faster-whisper local: {len(salida)} segmentos.")
         return salida
@@ -697,26 +863,50 @@ def recortar_clip_retroactivo(
 
     visual_src = ruta_video if (ruta_video and os.path.exists(ruta_video)) else ruta_imagen_fallback
     ass_filter = ""
+    sub_filter_alt = ""
+    tmp_ass_seguro = None
     if ruta_ass and os.path.exists(ruta_ass):
-        ass_esc = ruta_ass.replace("\\", "/")
+        try:
+            fd_a, tmp_ass_seguro = tempfile.mkstemp(suffix=".ass", prefix="karaoke_")
+            os.close(fd_a)
+            shutil.copyfile(ruta_ass, tmp_ass_seguro)
+            ass_path_use = tmp_ass_seguro
+        except Exception:
+            ass_path_use = ruta_ass
+        ass_esc = ass_path_use.replace("\\", "/")
         if len(ass_esc) >= 2 and ass_esc[1] == ":":
             ass_esc = ass_esc[0] + "\\:" + ass_esc[2:]
         ass_filter = f",ass='{ass_esc}'"
+        sub_filter_alt = f",subtitles='{ass_esc}'"
 
     intentos = [(visual_src, ass_filter)]
+    if sub_filter_alt:
+        intentos.append((visual_src, sub_filter_alt))
     if ass_filter:
         intentos.append((visual_src, ""))
     if visual_src:
+        intentos.append((None, ass_filter))
         intentos.append((None, ""))
 
-    for idx, (v_src, a_flt) in enumerate(intentos, start=1):
-        cmd = _construir_cmd_recorte(fbin, ruta_audio, t_inicio, duracion, ruta_salida, v_src, a_flt)
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
-            if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
-                return ruta_salida
-            err_txt = (res.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
-            print(f"[captura_viral] FFmpeg intento {idx}/{len(intentos)} falló (rc={res.returncode}): {err_txt}")
-        except Exception as e_ff:
-            print(f"[captura_viral] Excepción FFmpeg intento {idx}/{len(intentos)}: {e_ff}")
-    return None
+    try:
+        for idx, (v_src, a_flt) in enumerate(intentos, start=1):
+            cmd = _construir_cmd_recorte(fbin, ruta_audio, t_inicio, duracion, ruta_salida, v_src, a_flt)
+            try:
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+                if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
+                    if a_flt:
+                        print(f"[captura_viral] Clip MP4 generado CON subtítulos karaoke (intento {idx}/{len(intentos)}).")
+                    else:
+                        print(f"[captura_viral] Clip MP4 generado SIN subtítulos (fallback intento {idx}/{len(intentos)}).")
+                    return ruta_salida
+                err_txt = (res.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+                print(f"[captura_viral] FFmpeg intento {idx}/{len(intentos)} falló (rc={res.returncode}): {err_txt}")
+            except Exception as e_ff:
+                print(f"[captura_viral] Excepción FFmpeg intento {idx}/{len(intentos)}: {e_ff}")
+        return None
+    finally:
+        if tmp_ass_seguro and os.path.exists(tmp_ass_seguro):
+            try:
+                os.remove(tmp_ass_seguro)
+            except Exception:
+                pass

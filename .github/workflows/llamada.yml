@@ -62,7 +62,12 @@ jobs:
           rm -f ./ffmpeg ./ffprobe
           ln -sf $(which ffmpeg) ./ffmpeg
           ln -sf $(which ffprobe) ./ffprobe
+          if ! fc-list 2>/dev/null | grep -qi "DejaVu"; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig
+            fc-cache -f || true
+          fi
           echo "FFmpeg instalado y enlazado: $(which ffmpeg) -> ./ffmpeg"
+          ffmpeg -hide_banner -filters 2>/dev/null | grep -E " (ass|subtitles) " || echo "⚠️ Filtro ass/subtitles no listado en ffmpeg"
       - name: Ejecutar monitor y apertura de sala (con reintento ante fallos de arranque)
         run: |
           if [ "$MODO_DIAGNOSTICO" = "true" ]; then
