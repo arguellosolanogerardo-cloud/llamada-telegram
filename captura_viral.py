@@ -590,6 +590,69 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
 
 
 _WHISPER_MODEL_CACHE = None
+_CUDA_DISPONIBLE_CACHE: Optional[bool] = None
+_NVENC_DISPONIBLE_CACHE: dict[str, bool] = {}
+
+
+def _detectar_gpu_cuda() -> bool:
+    """Detecta si hay una GPU NVIDIA CUDA operativa (p. ej. RTX 3060 Ti) de forma segura."""
+    global _CUDA_DISPONIBLE_CACHE
+    if _CUDA_DISPONIBLE_CACHE is not None:
+        return _CUDA_DISPONIBLE_CACHE
+    if (os.environ.get("FORCE_CPU") or "").strip().lower() in ("1", "true", "yes"):
+        _CUDA_DISPONIBLE_CACHE = False
+        return False
+    try:
+        import ctranslate2
+        if hasattr(ctranslate2, "get_cuda_device_count") and ctranslate2.get_cuda_device_count() > 0:
+            _CUDA_DISPONIBLE_CACHE = True
+            return True
+    except Exception:
+        pass
+    try:
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            r = subprocess.run(
+                [smi, "--query-gpu=name", "--format=csv,noheader"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0 and (r.stdout or "").strip():
+                gpu_name = r.stdout.strip().splitlines()[0].strip()
+                print(f"[captura_viral] GPU NVIDIA detectada: {gpu_name}")
+                _CUDA_DISPONIBLE_CACHE = True
+                return True
+    except Exception:
+        pass
+    _CUDA_DISPONIBLE_CACHE = False
+    return False
+
+
+def _soporta_nvenc(fbin: str) -> bool:
+    """Verifica si FFmpeg soporta codificación por hardware h264_nvenc y hay GPU NVIDIA."""
+    if not fbin:
+        return False
+    if fbin in _NVENC_DISPONIBLE_CACHE:
+        return _NVENC_DISPONIBLE_CACHE[fbin]
+    if not _detectar_gpu_cuda():
+        _NVENC_DISPONIBLE_CACHE[fbin] = False
+        return False
+    try:
+        r = subprocess.run(
+            [fbin, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        ok = r.returncode == 0 and "h264_nvenc" in (r.stdout or "")
+        _NVENC_DISPONIBLE_CACHE[fbin] = ok
+        return ok
+    except Exception:
+        _NVENC_DISPONIBLE_CACHE[fbin] = False
+        return False
 
 
 def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio: float, duracion: float) -> list[dict]:
@@ -619,14 +682,19 @@ def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio
         if _WHISPER_MODEL_CACHE is None:
             model_pref = (os.environ.get("WHISPER_MODEL") or "base").strip() or "base"
             modelos_fw = [model_pref] if model_pref == "tiny" else [model_pref, "tiny"]
+            perfiles_hw = (
+                [("cuda", "float16"), ("cuda", "int8_float16"), ("cpu", "int8"), ("cpu", "float32")]
+                if _detectar_gpu_cuda()
+                else [("cpu", "int8"), ("cpu", "float32")]
+            )
             for m_fw in modelos_fw:
-                for c_type in ("int8", "float32"):
+                for dev, c_type in perfiles_hw:
                     try:
-                        _WHISPER_MODEL_CACHE = WhisperModel(m_fw, device="cpu", compute_type=c_type)
-                        print(f"[captura_viral] Modelo faster-whisper cargado: {m_fw} ({c_type})")
+                        _WHISPER_MODEL_CACHE = WhisperModel(m_fw, device=dev, compute_type=c_type)
+                        print(f"[captura_viral] Modelo faster-whisper cargado: {m_fw} ({dev}/{c_type})")
                         break
                     except Exception as e_load:
-                        print(f"[captura_viral] No se pudo cargar faster-whisper {m_fw}/{c_type}: {e_load}")
+                        print(f"[captura_viral] No se pudo cargar faster-whisper {m_fw}/{dev}/{c_type}: {e_load}")
                 if _WHISPER_MODEL_CACHE is not None:
                     break
             if _WHISPER_MODEL_CACHE is None:
@@ -774,7 +842,13 @@ def _construir_cmd_recorte(
     ruta_salida: str,
     visual_src: Optional[str],
     ass_filter: str,
+    usar_nvenc: bool = False,
 ) -> list[str]:
+    v_enc = (
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-b:v", "0"]
+        if usar_nvenc
+        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]
+    )
     cmd = [fbin, "-y", "-hide_banner", "-loglevel", "error"]
     if visual_src and os.path.exists(visual_src):
         ext = os.path.splitext(visual_src)[1].lower()
@@ -795,12 +869,7 @@ def _construir_cmd_recorte(
                 "1:a:0",
                 "-vf",
                 f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p{ass_filter}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "26",
+                *v_enc,
                 "-r",
                 "15",
                 "-c:a",
@@ -821,12 +890,7 @@ def _construir_cmd_recorte(
                 "-t",
                 f"{duracion:.2f}",
                 *(["-vf", ass_filter.lstrip(",")] if ass_filter else []),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "28",
+                *v_enc,
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -879,28 +943,35 @@ def recortar_clip_retroactivo(
         ass_filter = f",ass='{ass_esc}'"
         sub_filter_alt = f",subtitles='{ass_esc}'"
 
-    intentos = [(visual_src, ass_filter)]
+    nvenc_ok = _soporta_nvenc(fbin)
+    intentos: list[tuple[Optional[str], str, bool]] = []
+    if nvenc_ok:
+        intentos.append((visual_src, ass_filter, True))
+        if sub_filter_alt:
+            intentos.append((visual_src, sub_filter_alt, True))
+    intentos.append((visual_src, ass_filter, False))
     if sub_filter_alt:
-        intentos.append((visual_src, sub_filter_alt))
+        intentos.append((visual_src, sub_filter_alt, False))
     if ass_filter:
-        intentos.append((visual_src, ""))
+        intentos.append((visual_src, "", False))
     if visual_src:
-        intentos.append((None, ass_filter))
-        intentos.append((None, ""))
+        intentos.append((None, ass_filter, False))
+        intentos.append((None, "", False))
 
     try:
-        for idx, (v_src, a_flt) in enumerate(intentos, start=1):
-            cmd = _construir_cmd_recorte(fbin, ruta_audio, t_inicio, duracion, ruta_salida, v_src, a_flt)
+        for idx, (v_src, a_flt, use_gpu) in enumerate(intentos, start=1):
+            cmd = _construir_cmd_recorte(fbin, ruta_audio, t_inicio, duracion, ruta_salida, v_src, a_flt, usar_nvenc=use_gpu)
             try:
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
                 if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
+                    modo_enc = "GPU NVENC" if use_gpu else "CPU libx264"
                     if a_flt:
-                        print(f"[captura_viral] Clip MP4 generado CON subtítulos karaoke (intento {idx}/{len(intentos)}).")
+                        print(f"[captura_viral] Clip MP4 generado CON subtítulos karaoke ({modo_enc}, intento {idx}/{len(intentos)}).")
                     else:
-                        print(f"[captura_viral] Clip MP4 generado SIN subtítulos (fallback intento {idx}/{len(intentos)}).")
+                        print(f"[captura_viral] Clip MP4 generado SIN subtítulos ({modo_enc}, fallback intento {idx}/{len(intentos)}).")
                     return ruta_salida
                 err_txt = (res.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
-                print(f"[captura_viral] FFmpeg intento {idx}/{len(intentos)} falló (rc={res.returncode}): {err_txt}")
+                print(f"[captura_viral] FFmpeg intento {idx}/{len(intentos)} ({'NVENC' if use_gpu else 'CPU'}) falló (rc={res.returncode}): {err_txt}")
             except Exception as e_ff:
                 print(f"[captura_viral] Excepción FFmpeg intento {idx}/{len(intentos)}: {e_ff}")
         return None
