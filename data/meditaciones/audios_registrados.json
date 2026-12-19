@@ -895,5 +895,21 @@
     "fecha": "06/09/20",
     "maestro": "Alaniso",
     "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1074": {
+    "numero": 1074,
+    "tipo": "MEDITACION",
+    "titulo": "No se dejen llevar por la corriente de maldad",
+    "fecha": "06/05/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "1074": {
+    "numero": 1074,
+    "tipo": "MEDITACION",
+    "titulo": "No se dejen llevar por la corriente de maldad",
+    "fecha": "06/05/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
   }
 }
