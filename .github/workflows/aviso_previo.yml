@@ -1,0 +1,52 @@
+name: Aviso Previo Videollamada (7:26 PM)
+
+on:
+  schedule:
+    # 7:26 PM Colombia (UTC-5) = 00:26 UTC del día siguiente
+    - cron: '26 0 * * *'
+  workflow_dispatch:
+    inputs:
+      forzar:
+        description: 'Forzar reenvío aunque ya se haya enviado hoy (true/false)'
+        required: false
+        default: 'false'
+        type: string
+
+jobs:
+  enviar-aviso-previo:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependencias mínimas
+        run: pip install pillow requests
+      - name: Enviar aviso previo de preparación (7:26 PM Colombia)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          FORZAR_AVISO: ${{ inputs.forzar || 'false' }}
+        run: |
+          if [ "$FORZAR_AVISO" = "true" ]; then
+            python -u bot_comandos.py --aviso --forzar
+          else
+            python -u bot_comandos.py --aviso
+          fi
+      - name: Guardar registro de último aviso enviado
+        if: success()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.com"
+          git add data/meditaciones/ultimo_aviso_previo.json data/meditaciones/meta_hoy.json 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(aviso): registrar aviso previo 7:26 PM [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase --autostash -X theirs origin main && git push && break
+              sleep 3
+            done
+          fi

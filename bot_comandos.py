@@ -103,7 +103,7 @@ try:
 except Exception:
     def ZoneInfo(name="America/Bogota"):
         return timezone(timedelta(hours=-5))
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 from ia_resumen import buscar_en_minutas, obtener_minuta
 # Ensure stdout can handle Unicode emojis on Windows terminals
@@ -1851,7 +1851,7 @@ def limpiar_cola_y_temporales_render(conservar_meta: bool = False) -> None:
 def iniciar_servidor_health():
     port = int(os.environ.get("PORT", 8000))
     try:
-        server = HTTPServer(("0.0.0.0", port), HealthHandler)
+        server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
         server.serve_forever()
     except Exception as e:
         print("Nota servidor health check:", e)
@@ -4937,4 +4937,17 @@ def escuchar_comandos() -> None:
 
 
 if __name__ == "__main__":
+    if "--aviso" in sys.argv:
+        forzar = "--forzar" in sys.argv
+        m_id = enviar_aviso_preparacion_sala(forzar=forzar)
+        if m_id:
+            print(f"✅ Aviso previo enviado correctamente (message_id={m_id}).")
+            sys.exit(0)
+        else:
+            fecha_hoy = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d")
+            if not forzar and _cargar_fecha_ultimo_aviso() == fecha_hoy:
+                print(f"ℹ️ Aviso previo ya había sido enviado hoy ({fecha_hoy}).")
+                sys.exit(0)
+            print("❌ No se pudo enviar el aviso previo.")
+            sys.exit(1)
     escuchar_comandos()
