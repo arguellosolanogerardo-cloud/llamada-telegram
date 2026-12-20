@@ -88,10 +88,12 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          # 1. Publicar audio limpio MP3 en rama dedicada media-cache (sin inflar main ni disparar Render)
+          python media_cache_sync.py --merge --max-cache 5 || true
+          # 2. Registrar únicamente el JSON liviano en main con [skip render]
           git add data/radar_vistos.json
-          git add data/meditaciones/yt_clean_*.mp3
           if ! git diff --staged --quiet; then
-            git commit -m "chore(radar): registrar video y audio limpio en repositorio [skip ci]"
+            git commit -m "chore(radar): registrar video anunciado [skip ci] [skip render]"
             for i in 1 2 3; do
               git pull --rebase -X theirs origin main && git push && break
               sleep 2

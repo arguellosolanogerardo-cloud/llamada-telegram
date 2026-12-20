@@ -155,7 +155,7 @@ def sincronizar_github_vistos(vistos: list) -> None:
         contenido_str = json.dumps(unicos[-100:], indent=2)
         contenido_b64 = base64.b64encode(contenido_str.encode("utf-8")).decode("utf-8")
         payload = {
-            "message": "chore(radar): sincronizar radar_vistos.json [skip ci]",
+            "message": "chore(radar): sincronizar radar_vistos.json [skip ci] [skip render]",
             "content": contenido_b64,
             "sha": sha
         }

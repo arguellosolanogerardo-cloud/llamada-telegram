@@ -142,7 +142,7 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.com"
           git add data/
           if ! git diff --staged --quiet; then
-            git commit -m "chore: actualizar registro de asistencias y puntos [skip ci]"
+            git commit -m "chore: actualizar registro de asistencias y puntos [skip ci] [skip render]"
             for i in 1 2 3 4 5; do
               git pull --rebase --autostash -X theirs origin main && git push && break
               echo "Reintentando push ($i)..."

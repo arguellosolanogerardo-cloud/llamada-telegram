@@ -44,7 +44,7 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.com"
           git add data/meditaciones/ultimo_aviso_previo.json data/meditaciones/meta_hoy.json 2>/dev/null || true
           if ! git diff --staged --quiet; then
-            git commit -m "chore(aviso): registrar aviso previo 7:26 PM [skip ci]"
+            git commit -m "chore(aviso): registrar aviso previo 7:26 PM [skip ci] [skip render]"
             for i in 1 2 3; do
               git pull --rebase --autostash -X theirs origin main && git push && break
               sleep 3

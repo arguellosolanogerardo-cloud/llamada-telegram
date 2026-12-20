@@ -4,85 +4,128 @@ import json
 import sqlite3
 import hashlib
 import shutil
+import threading
 
 # Ruta unificada oficial de la base de datos de la Biblioteca (despliegue único)
 DB_BIBLIO_PATH = os.path.join("data", "biblioteca_v2.db")
 ZIP_BIBLIO_PATH = os.path.join("data", "biblioteca_v2.zip")
 
-# Limpieza de archivo temporal huérfano dejado por cortes abruptos previos en Render
-_db_tmp_orphan = DB_BIBLIO_PATH + ".tmp"
-if os.path.exists(_db_tmp_orphan):
+_BIBLIO_LOCK = threading.Lock()
+_BIBLIO_READY_EVENT = threading.Event()
+_BIBLIO_INICIADA = False
+_HTTP_READY_EVENT = threading.Event()
+
+
+def _preparar_biblioteca_en_disco() -> None:
+    """Descompresión atómica y verificación de biblioteca_v2.db en segundo plano.
+    No bloquea la apertura del puerto HTTP de Render al arrancar."""
+    global _BIBLIO_INICIADA
+    with _BIBLIO_LOCK:
+        if _BIBLIO_INICIADA:
+            return
+        _BIBLIO_INICIADA = True
+
     try:
-        print(f"[Biblioteca Startup] Eliminando archivo temporal huérfano: {_db_tmp_orphan}...")
-        os.remove(_db_tmp_orphan)
-        print("[Biblioteca Startup] Temporal huérfano eliminado con éxito.")
-    except Exception as _e_clean:
-        print(f"[Biblioteca Startup] Advertencia al eliminar temporal huérfano: {_e_clean}")
-
-# Descompresión atómica y control de versión automático al arrancar en Render
-if os.path.exists(ZIP_BIBLIO_PATH):
-    debe_descomprimir = False
-    v_zip = 0
-    if not os.path.exists(DB_BIBLIO_PATH):
-        print("[Biblioteca Startup] Base no encontrada en disco. Descomprimiendo...")
-        debe_descomprimir = True
-    else:
-        # 1. Comparar fecha de modificación
-        if os.path.getmtime(ZIP_BIBLIO_PATH) > os.path.getmtime(DB_BIBLIO_PATH):
-            print("[Biblioteca Startup] Archivo zip más reciente que la base en disco. Actualizando...")
-            debe_descomprimir = True
-        else:
-            # 2. Comparar versión interna (version.json en zip vs PRAGMA user_version en DB)
+        # Limpieza de archivo temporal huérfano dejado por cortes abruptos previos en Render
+        _db_tmp_orphan = DB_BIBLIO_PATH + ".tmp"
+        if os.path.exists(_db_tmp_orphan):
             try:
-                with zipfile.ZipFile(ZIP_BIBLIO_PATH, 'r') as zf:
-                    if "version.json" in zf.namelist():
-                        v_zip = int(json.loads(zf.read("version.json").decode("utf-8")).get("version", 0))
-                conn_chk = sqlite3.connect(DB_BIBLIO_PATH)
-                c_chk = conn_chk.cursor()
-                c_chk.execute("PRAGMA user_version")
-                v_db = c_chk.fetchone()[0]
-                conn_chk.close()
-                if v_zip > 0 and v_db != v_zip:
-                    print(f"[Biblioteca Startup] Discrepancia de versión: DB={v_db} vs ZIP={v_zip}. Actualizando...")
+                print(f"[Biblioteca Startup] Eliminando archivo temporal huérfano: {_db_tmp_orphan}...")
+                os.remove(_db_tmp_orphan)
+                print("[Biblioteca Startup] Temporal huérfano eliminado con éxito.")
+            except Exception as _e_clean:
+                print(f"[Biblioteca Startup] Advertencia al eliminar temporal huérfano: {_e_clean}")
+
+        # Descompresión atómica y control de versión automático al arrancar en Render
+        if os.path.exists(ZIP_BIBLIO_PATH):
+            debe_descomprimir = False
+            v_zip = 0
+            if not os.path.exists(DB_BIBLIO_PATH):
+                print("[Biblioteca Startup] Base no encontrada en disco. Descomprimiendo...")
+                debe_descomprimir = True
+            else:
+                # 1. Comparar fecha de modificación
+                if os.path.getmtime(ZIP_BIBLIO_PATH) > os.path.getmtime(DB_BIBLIO_PATH):
+                    print("[Biblioteca Startup] Archivo zip más reciente que la base en disco. Actualizando...")
                     debe_descomprimir = True
-            except Exception as e_v:
-                print(f"[Biblioteca Startup] Error comprobando versiones: {e_v}")
+                else:
+                    # 2. Comparar versión interna (version.json en zip vs PRAGMA user_version en DB)
+                    try:
+                        with zipfile.ZipFile(ZIP_BIBLIO_PATH, 'r') as zf:
+                            if "version.json" in zf.namelist():
+                                v_zip = int(json.loads(zf.read("version.json").decode("utf-8")).get("version", 0))
+                        conn_chk = sqlite3.connect(DB_BIBLIO_PATH)
+                        c_chk = conn_chk.cursor()
+                        c_chk.execute("PRAGMA user_version")
+                        v_db = c_chk.fetchone()[0]
+                        conn_chk.close()
+                        if v_zip > 0 and v_db != v_zip:
+                            print(f"[Biblioteca Startup] Discrepancia de versión: DB={v_db} vs ZIP={v_zip}. Actualizando...")
+                            debe_descomprimir = True
+                    except Exception as e_v:
+                        print(f"[Biblioteca Startup] Error comprobando versiones: {e_v}")
 
-    if debe_descomprimir:
-        db_tmp = DB_BIBLIO_PATH + ".tmp"
-        try:
-            print("[Biblioteca Startup] Extrayendo a archivo temporal para descompresión atómica...")
-            with zipfile.ZipFile(ZIP_BIBLIO_PATH, 'r') as zip_ref:
-                with zip_ref.open("biblioteca_v2.db") as source, open(db_tmp, "wb") as target:
-                    shutil.copyfileobj(source, target)
-                if "version.json" in zip_ref.namelist():
-                    zip_ref.extract("version.json", "data")
-
-            # Verificación estricta antes del reemplazo
-            print("[Biblioteca Startup] Verificando integridad y versión de la base temporal...")
-            conn_verif = sqlite3.connect(db_tmp)
-            c_verif = conn_verif.cursor()
-            c_verif.execute("PRAGMA quick_check")
-            chk_status = c_verif.fetchone()[0]
-            c_verif.execute("PRAGMA user_version")
-            v_extraida = c_verif.fetchone()[0]
-            conn_verif.close()
-
-            if chk_status != "ok":
-                raise ValueError(f"Integridad SQLite corrupta en archivo temporal: {chk_status}")
-            if v_zip > 0 and v_extraida > 0 and v_extraida != v_zip:
-                raise ValueError(f"user_version extraída ({v_extraida}) no coincide con version.json ({v_zip})")
-
-            # Reemplazo atómico
-            os.replace(db_tmp, DB_BIBLIO_PATH)
-            print(f"[Biblioteca Startup] Reemplazo atómico exitoso. Base activa user_version={v_extraida}.")
-        except Exception as e_atomic:
-            print(f"[Biblioteca Startup] ERROR en descompresión atómica: {e_atomic}. La base previa sigue intacta.")
-            if os.path.exists(db_tmp):
+            if debe_descomprimir:
+                db_tmp = DB_BIBLIO_PATH + ".tmp"
                 try:
-                    os.remove(db_tmp)
-                except Exception:
-                    pass
+                    print("[Biblioteca Startup] Extrayendo a archivo temporal para descompresión atómica...")
+                    with zipfile.ZipFile(ZIP_BIBLIO_PATH, 'r') as zip_ref:
+                        with zip_ref.open("biblioteca_v2.db") as source, open(db_tmp, "wb") as target:
+                            shutil.copyfileobj(source, target)
+                        if "version.json" in zip_ref.namelist():
+                            zip_ref.extract("version.json", "data")
+
+                    # Verificación estricta antes del reemplazo
+                    print("[Biblioteca Startup] Verificando integridad y versión de la base temporal...")
+                    conn_verif = sqlite3.connect(db_tmp)
+                    c_verif = conn_verif.cursor()
+                    c_verif.execute("PRAGMA quick_check")
+                    chk_status = c_verif.fetchone()[0]
+                    c_verif.execute("PRAGMA user_version")
+                    v_extraida = c_verif.fetchone()[0]
+                    conn_verif.close()
+
+                    if chk_status != "ok":
+                        raise ValueError(f"Integridad SQLite corrupta en archivo temporal: {chk_status}")
+                    if v_zip > 0 and v_extraida > 0 and v_extraida != v_zip:
+                        raise ValueError(f"user_version extraída ({v_extraida}) no coincide con version.json ({v_zip})")
+
+                    # Reemplazo atómico
+                    os.replace(db_tmp, DB_BIBLIO_PATH)
+                    print(f"[Biblioteca Startup] Reemplazo atómico exitoso. Base activa user_version={v_extraida}.")
+                except Exception as e_atomic:
+                    print(f"[Biblioteca Startup] ERROR en descompresión atómica: {e_atomic}. La base previa sigue intacta.")
+                    if os.path.exists(db_tmp):
+                        try:
+                            os.remove(db_tmp)
+                        except Exception:
+                            pass
+
+        # Registro de diagnóstico de SQLite y FTS5 tras preparar la base
+        try:
+            print(f"[SQLite Startup] Versión de SQLite del sistema: {sqlite3.sqlite_version}")
+            if os.path.exists(DB_BIBLIO_PATH):
+                _conn_diag = sqlite3.connect(DB_BIBLIO_PATH)
+                _c_diag = _conn_diag.cursor()
+                _c_diag.execute("SELECT count(*) FROM transcripciones_fts WHERE transcripciones_fts MATCH 'alanis*'")
+                _cnt_diag = _c_diag.fetchone()[0]
+                _conn_diag.close()
+                print(f"[SQLite Startup] Consulta de prueba FTS5 en biblioteca_v2.db OK: {_cnt_diag} registros encontrados.")
+            else:
+                print("[SQLite Startup] biblioteca_v2.db no está presente aún; FTS5 se activará al existir el archivo.")
+        except Exception as _e_diag:
+            print(f"[SQLite Startup] Advertencia al verificar FTS5: {_e_diag}")
+    finally:
+        _BIBLIO_READY_EVENT.set()
+
+
+def _asegurar_biblioteca_lista(esperar_seg: float = 15.0) -> None:
+    """Garantiza que biblioteca_v2.db esté lista antes de responder consultas de biblioteca."""
+    if _BIBLIO_READY_EVENT.is_set():
+        return
+    if not _BIBLIO_INICIADA:
+        threading.Thread(target=_preparar_biblioteca_en_disco, daemon=True).start()
+    _BIBLIO_READY_EVENT.wait(timeout=esperar_seg)
 
 import asyncio
 import json
@@ -204,21 +247,7 @@ def validar_indice_vectorial(dir_vectores: str = os.path.join("data", "vectores_
         print(f"[Vectores Startup] Error validando índice vectorial ({e_vidx}). Fallback FTS5.")
         return False
 
-# Registro de diagnóstico de SQLite y FTS5 al arrancar
-try:
-    print(f"[SQLite Startup] Versión de SQLite del sistema: {sqlite3.sqlite_version}")
-    _db_v2_check = os.path.join("data", "biblioteca_v2.db")
-    if os.path.exists(_db_v2_check):
-        _conn_diag = sqlite3.connect(_db_v2_check)
-        _c_diag = _conn_diag.cursor()
-        _c_diag.execute("SELECT count(*) FROM transcripciones_fts WHERE transcripciones_fts MATCH 'alanis*'")
-        _cnt_diag = _c_diag.fetchone()[0]
-        _conn_diag.close()
-        print(f"[SQLite Startup] Consulta de prueba FTS5 en biblioteca_v2.db OK: {_cnt_diag} registros encontrados.")
-    else:
-        print("[SQLite Startup] biblioteca_v2.db no está presente aún; FTS5 se activará al existir el archivo.")
-except Exception as _e_diag:
-    print(f"[SQLite Startup] Advertencia al verificar FTS5: {_e_diag}")
+# Diagnóstico SQLite/FTS5 diferido a _preparar_biblioteca_en_disco() para no bloquear apertura de PORT en Render.
 
 from catalogo_audios import identificar_audio_catalogo, formatear_info_audio, identificar_todos_los_audios, formatear_cola_audios
 from publicar_tarea import generar_anuncio_tarea, armar_teclado_audio, extraer_fecha_de_texto, obtener_info_bot, generar_banner_tarea_dia, generar_tarjeta_audio
@@ -390,31 +419,35 @@ def descargar_audio_youtube_robusto(vid_target: str, titulo_pista: str = "", pro
                 pass
         return (cache_clean, "YOUTUBE")
 
-    # 1b. Fallback GitHub Raw CDN (con sondeo inteligente si está recién anunciado)
-    url_raw_git = f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/yt_clean_{vid_target}.mp3"
+    # 1b. Fallback GitHub Raw CDN (prioriza rama dedicada media-cache, con respaldo en main)
+    urls_raw_git = [
+        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/media-cache/data/meditaciones/yt_clean_{vid_target}.mp3",
+        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/yt_clean_{vid_target}.mp3",
+    ]
     max_reintentos_cdn = 6 if progreso_callback else 4
     for intento_cdn in range(max_reintentos_cdn):
-        try:
-            url_nocache = f"{url_raw_git}?t={int(time.time())}"
-            req_cdn = urllib.request.Request(url_nocache, headers={"User-Agent": "BotTelegram/1.0"})
-            with urllib.request.urlopen(req_cdn, timeout=35) as resp:
-                if resp.status == 200:
-                    with open(cache_clean, "wb") as f_out:
-                        while True:
-                            chunk = resp.read(65536)
-                            if not chunk:
-                                break
-                            f_out.write(chunk)
-                    if os.path.exists(cache_clean) and os.path.getsize(cache_clean) > 1000:
-                        log_debug(f"✅ Audio {vid_target} descargado instantáneamente desde GitHub CDN ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
-                        if progreso_callback:
-                            try:
-                                progreso_callback(100, "⚡ *¡Audio oficial verificado y listo!*")
-                            except Exception:
-                                pass
-                        return (cache_clean, "YOUTUBE")
-        except Exception as e_cdn_err:
-            log_debug(f"Nota intento {intento_cdn + 1} CDN ({vid_target}): {e_cdn_err}")
+        for url_raw_git in urls_raw_git:
+            try:
+                url_nocache = f"{url_raw_git}?t={int(time.time())}"
+                req_cdn = urllib.request.Request(url_nocache, headers={"User-Agent": "BotTelegram/1.0"})
+                with urllib.request.urlopen(req_cdn, timeout=35) as resp:
+                    if resp.status == 200:
+                        with open(cache_clean, "wb") as f_out:
+                            while True:
+                                chunk = resp.read(65536)
+                                if not chunk:
+                                    break
+                                f_out.write(chunk)
+                        if os.path.exists(cache_clean) and os.path.getsize(cache_clean) > 1000:
+                            log_debug(f"✅ Audio {vid_target} descargado instantáneamente desde GitHub CDN ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
+                            if progreso_callback:
+                                try:
+                                    progreso_callback(100, "⚡ *¡Audio oficial verificado y listo!*")
+                                except Exception:
+                                    pass
+                            return (cache_clean, "YOUTUBE")
+            except Exception as e_cdn_err:
+                log_debug(f"Nota intento {intento_cdn + 1} CDN ({vid_target}): {e_cdn_err}")
 
         if intento_cdn < max_reintentos_cdn - 1:
             if progreso_callback:
@@ -766,7 +799,7 @@ def sincronizar_github_audios_registrados(db: dict) -> None:
         contenido_str = json.dumps(db, ensure_ascii=False, indent=2)
         contenido_b64 = base64.b64encode(contenido_str.encode("utf-8")).decode("utf-8")
         payload = {
-            "message": "chore(audio): sincronizar catalogo audios_registrados.json [skip ci]",
+            "message": "chore(audio): sincronizar catalogo audios_registrados.json [skip ci] [skip render]",
             "content": contenido_b64,
         }
         if sha:
@@ -1603,6 +1636,11 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"Bot Comandos OK")
 
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+
     def do_POST(self):
         if self.path.startswith("/api/reproduccion_actual"):
             try:
@@ -1852,9 +1890,12 @@ def iniciar_servidor_health():
     port = int(os.environ.get("PORT", 8000))
     try:
         server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+        _HTTP_READY_EVENT.set()
+        print(f"🌐 Servidor HTTP Health Check activo en 0.0.0.0:{port}", flush=True)
         server.serve_forever()
     except Exception as e:
-        print("Nota servidor health check:", e)
+        _HTTP_READY_EVENT.set()
+        print("Nota servidor health check:", e, flush=True)
 
 
 
@@ -3130,6 +3171,7 @@ def responder_consulta_biblioteca(chat_id: int | str, texto: str, msg_id_reply: 
     # V2 controlado por variable de entorno BUSQUEDA_V2 (OFF por defecto: "0")
     # Si BUSQUEDA_V2=0 o si V2 falla, ejecuta automáticamente V1 sobre la misma base
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    _asegurar_biblioteca_lista(esperar_seg=15.0)
     db_activa = DB_BIBLIO_PATH if os.path.exists(DB_BIBLIO_PATH) else os.path.join("data", "biblioteca_conocimiento_universal.db")
 
     if os.environ.get("BUSQUEDA_V2", "0") == "1":
@@ -3662,8 +3704,12 @@ def escuchar_comandos() -> None:
         print("Error: Define la variable de entorno BOT_TOKEN.")
         return
 
-    # Iniciar servidor HTTP para health check (Koyeb / Render)
+    # Iniciar servidor HTTP para health check PRIMERO para responder a Render en <1s
     threading.Thread(target=iniciar_servidor_health, daemon=True).start()
+    _HTTP_READY_EVENT.wait(timeout=1.5)
+
+    # Preparar biblioteca_v2.db en segundo plano sin bloquear el puerto HTTP
+    threading.Thread(target=_preparar_biblioteca_en_disco, daemon=True).start()
 
     # Iniciar reloj para aviso previo de preparación automático (7:26 PM Colombia - 30 min antes)
     def hilo_recordatorio_726():

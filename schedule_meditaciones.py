@@ -113,7 +113,7 @@ def _sincronizar_github_historial_pub(historial: dict) -> None:
             json.dumps(historial, ensure_ascii=False, indent=2).encode("utf-8")
         ).decode("utf-8")
         body = {
-            "message": "chore(3am): sincronizar registro_publicaciones_3am.json [skip ci]",
+            "message": "chore(3am): sincronizar registro_publicaciones_3am.json [skip ci] [skip render]",
             "content": contenido_b64,
         }
         if sha:

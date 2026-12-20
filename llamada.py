@@ -1624,22 +1624,24 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
                         print(f"Nota descargando msg_id_audio={mid_r} desde grupo:", e_dl_r)
 
                 if not ruta_local_r and vid_r:
-                    try:
-                        url_raw_git = f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/yt_clean_{vid_r}.mp3"
-                        dest_cdn = os.path.join(CARPETA_MEDITACIONES, f"yt_clean_{vid_r}.mp3")
-                        req_c = urllib.request.Request(url_raw_git, headers={"User-Agent": "LlamadaSync"})
-                        with urllib.request.urlopen(req_c, timeout=30) as r_c:
-                            if r_c.status == 200:
-                                with open(dest_cdn, "wb") as f_cdn:
-                                    while True:
-                                        chunk = r_c.read(65536)
-                                        if not chunk:
-                                            break
-                                        f_cdn.write(chunk)
-                        if os.path.exists(dest_cdn) and os.path.getsize(dest_cdn) > 5000:
-                            ruta_local_r = dest_cdn
-                    except Exception as e_cdn:
-                        print(f"Nota descargando vid={vid_r} desde GitHub CDN en llamada:", e_cdn)
+                    dest_cdn = os.path.join(CARPETA_MEDITACIONES, f"yt_clean_{vid_r}.mp3")
+                    for rama_cdn in ("media-cache", "main"):
+                        try:
+                            url_raw_git = f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/{rama_cdn}/data/meditaciones/yt_clean_{vid_r}.mp3"
+                            req_c = urllib.request.Request(url_raw_git, headers={"User-Agent": "LlamadaSync"})
+                            with urllib.request.urlopen(req_c, timeout=30) as r_c:
+                                if r_c.status == 200:
+                                    with open(dest_cdn, "wb") as f_cdn:
+                                        while True:
+                                            chunk = r_c.read(65536)
+                                            if not chunk:
+                                                break
+                                            f_cdn.write(chunk)
+                            if os.path.exists(dest_cdn) and os.path.getsize(dest_cdn) > 5000:
+                                ruta_local_r = dest_cdn
+                                break
+                        except Exception as e_cdn:
+                            print(f"Nota descargando vid={vid_r} desde GitHub CDN ({rama_cdn}) en llamada:", e_cdn)
 
                 if not ruta_local_r and inf_r.get("numero") and inf_r.get("tipo") and not inf_r.get("es_mario"):
                     try:

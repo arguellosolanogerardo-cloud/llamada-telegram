@@ -15,9 +15,8 @@ google_credentials.json
 *.pfx
 *cookies.txt
 
-# Temporary audio & images
+# Temporary audio & images (los yt_clean_*.mp3 se publican en la rama huérfana media-cache, nunca en main)
 data/meditaciones/*.mp3
-!data/meditaciones/yt_clean_*.mp3
 data/meditaciones/*.wav
 data/meditaciones/*.png
 data/meditaciones/*.jpg
@@ -42,7 +41,8 @@ ffprobe
 ffmpeg.exe
 ffprobe.exe
 
-# Archivos de datos grandes (>100MB) — no van en GitHub
+# Archivos de datos grandes (>100MB) o zips obsoletos — no van en GitHub
+data/biblioteca.zip
 data/biblioteca_conocimiento_universal.db
 data/*.db
 backup_crudo/

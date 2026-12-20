@@ -385,54 +385,82 @@ def ejecutar_ciclo(args) -> bool:
     vids_hoy = []
 
 
-    # 5. Sincronización con GitHub si hubo descargas, registros, rotaciones o videos pre-renderizados
-    res_st_audios = subprocess.run([GIT_BIN, "status", "--porcelain", CARP_MED, RUTA_AUDIOS_REG], capture_output=True, text=True)
-    hay_cambios_locales = bool(res_st_audios.stdout.strip())
-    hay_cambios = bool(descargados_ok or eliminados or vids_hoy or hay_cambios_locales)
+    # 5. Sincronización desacoplada:
+    #    - MP3 pesados -> rama huérfana `media-cache` (NO infla `main`, NO dispara Render)
+    #    - Catálogo JSON ligero -> rama `main` con [skip ci] [skip render]
+    res_st_audios = subprocess.run([GIT_BIN, "status", "--porcelain", RUTA_AUDIOS_REG], capture_output=True, text=True)
+    hay_cambios_catalogo = bool(res_st_audios.stdout.strip())
+    mp3s_locales = sorted(
+        glob.glob(os.path.join(CARP_MED, "yt_clean_*.mp3")),
+        key=lambda p: os.path.getmtime(p),
+        reverse=True,
+    )
+    hay_cambios = bool(descargados_ok or eliminados or vids_hoy or hay_cambios_catalogo)
 
-    if hay_cambios and not args.no_push:
-        print("\n🚀 Sincronizando repositorio con GitHub (origin/main)...")
+    if not args.no_push and mp3s_locales and (descargados_ok or eliminados or hay_cambios_catalogo):
+        if en_ventana_protegida_llamada():
+            print("\n⏸️ En ventana protegida de videollamada (7:15 PM - 8:15 PM Colombia).")
+            print("   Se posterga la sincronización de media-cache hasta después de las 8:15 PM.")
+        else:
+            print("\n☁️ Sincronizando audios limpios hacia rama dedicada origin/media-cache (sin disparar Render)...")
+            try:
+                from media_cache_sync import sincronizar_media_cache
+                res_mc = sincronizar_media_cache(
+                    archivos_mp3=mp3s_locales,
+                    conservar_remotos=False,
+                    max_cache=args.max_cache,
+                    push=True,
+                    git_bin=GIT_BIN,
+                )
+                if res_mc.get("ok"):
+                    if res_mc.get("pushed"):
+                        print(f"   ✅ media-cache actualizado con {res_mc.get('count')} audio(s) sin reiniciar Render.")
+                    else:
+                        print(f"   ℹ️ {res_mc.get('note', 'media-cache sin cambios.')}")
+                else:
+                    print(f"   ⚠️ Error sincronizando media-cache: {res_mc.get('error')}")
+            except Exception as e_mc:
+                print(f"   ⚠️ Excepción sincronizando media-cache: {e_mc}")
+
+    if hay_cambios_catalogo and not args.no_push:
+        print("\n🚀 Sincronizando catálogo JSON ligero con GitHub (origin/main [skip render])...")
         try:
-            # Nota: centinela solo gestiona audios y catálogo; radar_vistos.json es exclusivo de radar_youtube.py
+            # Nota: centinela solo sube audios_registrados.json a main; los MP3 van a media-cache
             if os.path.exists(RUTA_AUDIOS_REG):
                 subprocess.run([GIT_BIN, "add", RUTA_AUDIOS_REG], check=True)
-
-            for f_mp3 in glob.glob(os.path.join(CARP_MED, "yt_clean_*.mp3")):
-                if os.path.exists(f_mp3):
-                    subprocess.run([GIT_BIN, "add", f_mp3], check=True)
 
             partes = []
             if descargados_ok:
                 partes.append(f"precarga de {len(descargados_ok)} audio(s)")
-            elif hay_cambios_locales:
-                partes.append("actualizacion de audios y catalogo")
+            elif hay_cambios_catalogo:
+                partes.append("actualizacion de catalogo")
             if eliminados:
                 partes.append(f"rotacion de {len(eliminados)} audio(s) a catalogo permanente")
             if vids_hoy:
                 partes.append(f"{len(vids_hoy)} video(s) pre-renderizado(s)")
-            msg = f"chore(meditacion): {', '.join(partes)}"
+            msg = f"chore(meditacion): {', '.join(partes)} [skip ci] [skip render]"
 
             res_c = subprocess.run([GIT_BIN, "commit", "-m", msg], capture_output=True, text=True)
             if res_c.returncode == 0:
-                print("   ✅ Commit creado localmente.")
+                print("   ✅ Commit de catálogo creado localmente.")
             else:
                 print(f"   ℹ️ Sin cambios pendientes para commit: {res_c.stdout.strip()}")
         except Exception as e_git:
             print(f"   ⚠️ Error preparando commit en Git: {e_git}")
 
-    # Empujar a GitHub si no estamos en la ventana protegida de la videollamada
+    # Empujar catálogo ligero a GitHub si no estamos en la ventana protegida de la videollamada
     if not args.no_push and hay_commits_pendientes_push():
         if en_ventana_protegida_llamada():
             print("\n⏸️ En ventana protegida de videollamada (7:15 PM - 8:15 PM Colombia).")
-            print("   Se posterga el 'git push' a GitHub para no reiniciar el bot en Render.")
+            print("   Se posterga el 'git push' a GitHub para no interferir con la sala.")
             print("   Se sincronizará automáticamente en el próximo ciclo después de las 8:15 PM.")
         else:
-            print("\n🚀 Sincronizando repositorio con GitHub (origin/main)...")
+            print("\n🚀 Sincronizando catálogo con GitHub (origin/main)...")
             try:
                 subprocess.run([GIT_BIN, "pull", "--rebase", "origin", "main"], check=False)
                 res_p = subprocess.run([GIT_BIN, "push", "origin", "main"], capture_output=True, text=True)
                 if res_p.returncode == 0:
-                    print("   ✅ Push exitoso a GitHub. Render comenzará el despliegue con el audio listo.")
+                    print("   ✅ Push de catálogo exitoso a GitHub ([skip render] activo).")
                 else:
                     print(f"   ⚠️ Error en git push: {res_p.stderr.strip()}")
             except Exception as e_push:
