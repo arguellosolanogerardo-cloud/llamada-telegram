@@ -42,7 +42,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install telethon py-tgcalls pillow reportlab edge-tts requests faster-whisper
+      - run: pip install telethon py-tgcalls pillow reportlab edge-tts requests faster-whisper "av<17"
       - name: Preparar dependencias de audio y enlaces para PyTgCalls
         run: |
           if ! which ffmpeg >/dev/null 2>&1 || ! which ffprobe >/dev/null 2>&1; then

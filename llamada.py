@@ -385,9 +385,9 @@ async def limpiar_mensajes_temporales(client, entidad, ids_a_borrar: set) -> Non
         print("Ventanas y avisos temporales eliminados con Bot API.")
 
 
-def _enviar_media_con_bot(endpoint: str, field_name: str, ruta_archivo: str, mime_type: str, caption: str = "", reply_markup: dict = None, timeout_sec: int = 45) -> None:
+def _enviar_media_con_bot(endpoint: str, field_name: str, ruta_archivo: str, mime_type: str, caption: str = "", reply_markup: dict = None, timeout_sec: int = 45) -> int | None:
     if not BOT_TOKEN or not ruta_archivo or not os.path.exists(ruta_archivo):
-        return
+        return None
     boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}"
     try:
@@ -411,17 +411,24 @@ def _enviar_media_con_bot(endpoint: str, field_name: str, ruta_archivo: str, mim
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
         )
         with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+            raw_resp = r.read().decode("utf-8", errors="replace")
             print(f"Media ({endpoint}) enviado con bot exitosamente:", r.status)
+            try:
+                data_r = json.loads(raw_resp)
+                return (data_r.get("result") or {}).get("message_id")
+            except Exception:
+                return None
     except Exception as e:
         print(f"Nota enviando media ({endpoint}) con bot:", e)
+        return None
 
 
-def enviar_foto_con_bot(ruta_foto: str, caption: str = "", reply_markup: dict = None) -> None:
-    _enviar_media_con_bot("sendPhoto", "photo", ruta_foto, "image/jpeg", caption=caption, reply_markup=reply_markup, timeout_sec=30)
+def enviar_foto_con_bot(ruta_foto: str, caption: str = "", reply_markup: dict = None) -> int | None:
+    return _enviar_media_con_bot("sendPhoto", "photo", ruta_foto, "image/jpeg", caption=caption, reply_markup=reply_markup, timeout_sec=30)
 
 
-def enviar_video_con_bot(ruta_video: str, caption: str = "", reply_markup: dict = None) -> None:
-    _enviar_media_con_bot("sendVideo", "video", ruta_video, "video/mp4", caption=caption, reply_markup=reply_markup, timeout_sec=90)
+def enviar_video_con_bot(ruta_video: str, caption: str = "", reply_markup: dict = None) -> int | None:
+    return _enviar_media_con_bot("sendVideo", "video", ruta_video, "video/mp4", caption=caption, reply_markup=reply_markup, timeout_sec=90)
 
 
 def generar_sonido_campana_gong(ruta_salida: str = os.path.join(CARPETA_MEDITACIONES, "campana.wav"), duracion: float = 3.5) -> str:
@@ -2805,6 +2812,7 @@ async def main() -> None:
         dur_pista_actual = 0.0
         ruta_activa_audio = ""
         ruta_caratula_actual = ""
+        ruta_caratula_base = ""
         msg_panel_meditacion_id = None
         ultimo_texto_panel = ""
         tarea_panel_progreso = None
@@ -2872,7 +2880,12 @@ async def main() -> None:
                         t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
                         t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
                     ruta_src_audio = ruta_activa_audio
-                    ruta_src_video = ruta_caratula_actual if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual)) else None
+                    if ruta_caratula_base and os.path.exists(ruta_caratula_base):
+                        ruta_src_video = ruta_caratula_base
+                    elif ruta_caratula_actual and os.path.exists(ruta_caratula_actual):
+                        ruta_src_video = ruta_caratula_actual
+                    else:
+                        ruta_src_video = None
                 elif modo_j == "vivo" and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:
                     ruta_wav_tmp = os.path.join(carp_tmp, f"vivo_{ts_id}.wav")
                     dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=ventana_j)
@@ -2937,18 +2950,22 @@ async def main() -> None:
 
                 solo_descarga = bool(job.get("solo_descarga"))
                 if not solo_descarga:
+                    vid_msg_id = None
                     if clip_gen:
-                        enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
+                        vid_msg_id = enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
                     if texto_expandible:
                         enviado_tr = False
                         try:
                             url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-                            payload_tr = json.dumps({
+                            payload_obj = {
                                 "chat_id": CHAT_ID,
                                 "text": texto_expandible,
                                 "parse_mode": "HTML",
                                 "disable_web_page_preview": True,
-                            }).encode("utf-8")
+                            }
+                            if vid_msg_id:
+                                payload_obj["reply_to_message_id"] = vid_msg_id
+                            payload_tr = json.dumps(payload_obj).encode("utf-8")
                             urllib.request.urlopen(
                                 urllib.request.Request(url_msg_tr, data=payload_tr, headers={"Content-Type": "application/json"}),
                                 timeout=15,
@@ -2963,11 +2980,14 @@ async def main() -> None:
                                 texto_plano = _re_tr.sub(r"<[^>]+>", "", texto_expandible)
                                 texto_plano = _html_tr.unescape(texto_plano)[:4000]
                                 url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-                                payload_tr_plain = json.dumps({
+                                payload_plain_obj = {
                                     "chat_id": CHAT_ID,
                                     "text": texto_plano,
                                     "disable_web_page_preview": True,
-                                }).encode("utf-8")
+                                }
+                                if vid_msg_id:
+                                    payload_plain_obj["reply_to_message_id"] = vid_msg_id
+                                payload_tr_plain = json.dumps(payload_plain_obj).encode("utf-8")
                                 urllib.request.urlopen(
                                     urllib.request.Request(url_msg_tr, data=payload_tr_plain, headers={"Content-Type": "application/json"}),
                                     timeout=15,
@@ -3238,9 +3258,10 @@ async def main() -> None:
 
         async def cerrar_pantalla_emision_video():
             """Cierra de forma limpia la transmisión de video/pantalla compartida en Telegram sin salir de la llamada ni interrumpir micrófonos ni grabación."""
-            nonlocal ruta_caratula_actual, tgcalls, destino, client, input_call
+            nonlocal ruta_caratula_actual, ruta_caratula_base, tgcalls, destino, client, input_call
             print("📺 Cerrando pantalla de emisión de video en Telegram...")
             ruta_caratula_actual = ""
+            ruta_caratula_base = ""
 
             # 1. Detener presentación a nivel PyTgCalls / WebRTC si estaba activa
             if tgcalls:
@@ -3357,7 +3378,7 @@ async def main() -> None:
             # Pre-procesa en segundo plano para que los recursos (audio con gong y video carátula) estén listos
             async def _preparar_meditacion_completa():
                 try:
-                    nonlocal ruta_caratula_actual, ruta_activa_audio
+                    nonlocal ruta_caratula_actual, ruta_caratula_base, ruta_activa_audio
                     audio_base = (await preparar_audio_eq()) if MEJORA_AUDIO else (ruta_meditacion or (cola_reproduccion[0]["ruta"] if cola_reproduccion else ""))
                     if audio_base and os.path.exists(audio_base):
                         audio_con_gong = await asyncio.to_thread(agregar_gongs_al_audio, audio_base)
@@ -3384,6 +3405,7 @@ async def main() -> None:
                         if vid and os.path.exists(vid) and vid.lower().endswith((".mp4", ".jpg", ".png")):
                             recursos_meditacion_preparados["video"] = os.path.abspath(vid)
                             ruta_caratula_actual = recursos_meditacion_preparados["video"]
+                            ruta_caratula_base = recursos_meditacion_preparados["video"]
                         print(f"✨ Recursos ({tipo_act} #{n_act}) pre-generados exitosamente en segundo plano.")
                         # Pre-generar carátulas del resto de la cola en segundo plano
                         if cola_reproduccion and len(cola_reproduccion) > 1:
@@ -3483,7 +3505,7 @@ async def main() -> None:
 
 
         async def saltar_a_posicion(nueva_pos: float) -> bool:
-            nonlocal token_reproduccion, dur_pista_actual, ruta_activa_audio, ruta_caratula_actual
+            nonlocal token_reproduccion, dur_pista_actual, ruta_activa_audio, ruta_caratula_actual, ruta_caratula_base
             if not (tgcalls and reproduciendo_meditacion and ruta_activa_audio):
                 return False
             try:
@@ -3507,7 +3529,17 @@ async def main() -> None:
                     tipo_m = (info_catalogo_hoy or {}).get("tipo") or ("MENSAJE" if "MENSAJE" in str(tit_m).upper() else "MEDITACION")
                     vid_seek = (cola_reproduccion[indice_pista_actual].get("info") or {}).get("video_id") or ""
                     tag_seek = generar_tag_pista(tipo_m, num_m, vid_seek, tit_m, m_m, indice_pista_actual, ruta_activa_audio)
-                    ruta_video_base = ruta_caratula_actual if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual) and ruta_caratula_actual.lower().endswith(".mp4")) else os.path.join(CARPETA_MEDITACIONES, f"caratula_{tag_seek}.mp4")
+                    ruta_video_base = (
+                        ruta_caratula_base
+                        if (ruta_caratula_base and os.path.exists(ruta_caratula_base) and ruta_caratula_base.lower().endswith(".mp4"))
+                        else (
+                            ruta_caratula_actual
+                            if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual) and ruta_caratula_actual.lower().endswith(".mp4") and "caratula_seek_" not in os.path.basename(ruta_caratula_actual))
+                            else os.path.join(CARPETA_MEDITACIONES, f"caratula_{tag_seek}.mp4")
+                        )
+                    )
+                    if os.path.exists(ruta_video_base) and "caratula_seek_" not in os.path.basename(ruta_video_base):
+                        ruta_caratula_base = ruta_video_base
                     destino_video_seek = os.path.join(CARPETA_MEDITACIONES, f"caratula_seek_{token_seek}.mp4")
                     if os.path.exists(ruta_video_base) and os.path.getsize(ruta_video_base) > 5000:
                         import subprocess
@@ -3771,7 +3803,7 @@ async def main() -> None:
 
         async def reproducir_meditacion(pista_idx: int = 0):
             with open("repro_debug.txt", "a", encoding="utf-8") as f: f.write(f"\\n--- Iniciando reproducir_meditacion {pista_idx} ---\\n")
-            nonlocal reproduciendo_meditacion, meditacion_activa_hoy, indice_pista_actual, ruta_meditacion, info_catalogo_hoy, ultimo_error_reproduccion, token_reproduccion, tarea_panel_progreso, msg_panel_meditacion_id, ultimo_texto_panel, ruta_caratula_actual, ruta_activa_audio
+            nonlocal reproduciendo_meditacion, meditacion_activa_hoy, indice_pista_actual, ruta_meditacion, info_catalogo_hoy, ultimo_error_reproduccion, token_reproduccion, tarea_panel_progreso, msg_panel_meditacion_id, ultimo_texto_panel, ruta_caratula_actual, ruta_caratula_base, ruta_activa_audio
             ultimo_error_reproduccion = ""
             cancelar_espera_post_meditacion()
             if not tgcalls:
@@ -3810,6 +3842,7 @@ async def main() -> None:
             meditacion_activa_hoy = True
             eq_estado["cambiando"] = True
             ruta_caratula_actual = ""
+            ruta_caratula_base = ""
             pausar_grabacion_por_reproduccion(f"inicio_pista_{pista_idx + 1}")
 
             if tarea_panel_progreso and not tarea_panel_progreso.done():
@@ -3907,6 +3940,7 @@ async def main() -> None:
                     except Exception as e_car:
                         print(f"Nota obteniendo carátula en paralelo para Pista #{pista_idx + 1}:", e_car)
                         ruta_caratula_actual = ""
+                        ruta_caratula_base = ""
                 else:
                     try:
                         inf_pista = pista_actual.get("info") or info_catalogo_hoy or {}
@@ -3936,6 +3970,10 @@ async def main() -> None:
                     except Exception as e_car:
                         print(f"Nota generando carátula para Pista #{pista_idx + 1}:", e_car)
                         ruta_caratula_actual = ""
+                        ruta_caratula_base = ""
+
+                if ruta_caratula_actual and os.path.exists(ruta_caratula_actual) and "caratula_seek_" not in os.path.basename(ruta_caratula_actual):
+                    ruta_caratula_base = ruta_caratula_actual
 
                 if token_reproduccion != mi_token_repro or not reproduciendo_meditacion:
                     return False

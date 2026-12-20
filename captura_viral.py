@@ -423,7 +423,7 @@ def generar_subtitulos_ass(segments: list[dict], ruta_ass: str) -> Optional[str]
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Karaoke,{fuente_ass},42,&H0000F2FF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,3,2,2,60,60,110,1",
+        f"Style: Karaoke,{fuente_ass},34,&H0000F2FF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,0,0,3,8,0,2,60,60,175,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -502,7 +502,7 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
                 {
                     "parts": [
                         {"text": prompt},
-                        {"inline_data": {"mime_type": "audio/mp3", "data": b64_audio}},
+                        {"inline_data": {"mime_type": "audio/mpeg", "data": b64_audio}},
                     ]
                 }
             ],
@@ -517,8 +517,33 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
             if m and m not in modelos_candidatos:
                 modelos_candidatos.append(m)
 
+        # Descubrimiento dinámico de modelos flash disponibles si los hardcoded devolvieran 404
+        def _descubrir_modelos_gemini() -> list[str]:
+            encontrados: list[str] = []
+            try:
+                url_ls = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+                with urllib.request.urlopen(urllib.request.Request(url_ls, method="GET"), timeout=15) as r_ls:
+                    data_ls = json.loads(r_ls.read().decode("utf-8"))
+                for item in data_ls.get("models") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    methods = item.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    nombre = str(item.get("name") or "").replace("models/", "").strip()
+                    if nombre and "flash" in nombre.lower() and "tts" not in nombre.lower() and "image" not in nombre.lower():
+                        if nombre not in encontrados:
+                            encontrados.append(nombre)
+            except Exception as e_ls:
+                print(f"[captura_viral] Nota listando modelos Gemini: {e_ls}")
+            return encontrados
+
+        descubiertos_agregados = False
         last_err = None
-        for modelo in modelos_candidatos:
+        idx_m = 0
+        while idx_m < len(modelos_candidatos):
+            modelo = modelos_candidatos[idx_m]
+            idx_m += 1
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
                 req = urllib.request.Request(
@@ -575,6 +600,11 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
             except Exception as e_m:
                 last_err = e_m
                 print(f"[captura_viral] Gemini ({modelo}) falló: {e_m}")
+                if "404" in str(e_m) and not descubiertos_agregados:
+                    descubiertos_agregados = True
+                    for m_dyn in _descubrir_modelos_gemini():
+                        if m_dyn not in modelos_candidatos:
+                            modelos_candidatos.append(m_dyn)
         if last_err:
             print(f"[captura_viral] Todos los modelos Gemini fallaron: {last_err}")
         return []
@@ -655,12 +685,44 @@ def _soporta_nvenc(fbin: str) -> bool:
         return False
 
 
+def _add_nvidia_dll_dirs() -> None:
+    """En Windows, ctranslate2 necesita cublas/cudnn de los paquetes pip nvidia-*."""
+    if os.name != "nt":
+        return
+    for base in sys.path:
+        nvidia = os.path.join(base, "nvidia")
+        if not os.path.isdir(nvidia):
+            continue
+        for pkg in os.listdir(nvidia):
+            bin_dir = os.path.join(nvidia, pkg, "bin")
+            if os.path.isdir(bin_dir):
+                try:
+                    os.add_dll_directory(bin_dir)
+                except Exception:
+                    pass
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+
+
+def _cargar_wav_float32_mono(ruta_wav: str):
+    """Lee un WAV PCM 16-bit 16kHz mono a numpy float32 [-1, 1] sin depender de PyAV (av.open)."""
+    import numpy as np
+
+    with wave.open(ruta_wav, "rb") as wf:
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+    if not raw:
+        return None
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio: float, duracion: float) -> list[dict]:
     """Transcribe localmente en Python usando faster-whisper (funciona en Linux/GitHub Actions y Windows)."""
     global _WHISPER_MODEL_CACHE
+    _add_nvidia_dll_dirs()
     try:
         from faster_whisper import WhisperModel
-    except Exception:
+    except Exception as e_imp:
+        print(f"[captura_viral] faster-whisper no disponible en este entorno: {e_imp}")
         return []
 
     tmp_wav = None
@@ -672,12 +734,22 @@ def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio
             "-ss", str(max(0.0, float(t_inicio))),
             "-t", f"{duracion:.2f}",
             "-i", ruta_audio,
-            "-vn", "-ac", "1", "-ar", "16000",
+            "-vn", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16",
             tmp_wav,
         ]
         res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
         if res_ext.returncode != 0 or not os.path.exists(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
             return []
+
+        # Cargar WAV a numpy float32 directamente para evitar incompatibilidad de PyAV>=19
+        # con faster-whisper (av.open(..., metadata_errors="ignore")).
+        try:
+            audio_input = _cargar_wav_float32_mono(tmp_wav)
+            if audio_input is None or len(audio_input) < 800:
+                return []
+        except Exception as e_np:
+            print(f"[captura_viral] Nota leyendo WAV con numpy ({e_np}); usando ruta directa...")
+            audio_input = tmp_wav
 
         if _WHISPER_MODEL_CACHE is None:
             model_pref = (os.environ.get("WHISPER_MODEL") or "base").strip() or "base"
@@ -709,7 +781,7 @@ def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio
             }
             if usar_vad:
                 kwargs["vad_parameters"] = {"min_silence_duration_ms": 500, "threshold": 0.3}
-            segments_iter, _ = _WHISPER_MODEL_CACHE.transcribe(tmp_wav, **kwargs)
+            segments_iter, _ = _WHISPER_MODEL_CACHE.transcribe(audio_input, **kwargs)
             res_list = []
             for seg in segments_iter:
                 txt = (getattr(seg, "text", "") or "").strip()
@@ -737,12 +809,35 @@ def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio
         try:
             salida = _ejecutar_fw(usar_vad=True)
         except Exception as e_vad:
-            print(f"[captura_viral] faster-whisper con VAD falló ({e_vad}); reintentando sin VAD...")
-            salida = []
+            msg_vad = str(e_vad).lower()
+            if any(k in msg_vad for k in ("cublas", "cudnn", "cuda", "nvrtc")):
+                print(f"[captura_viral] Error CUDA en inferencia ({e_vad}); cambiando a CPU/int8...")
+                _WHISPER_MODEL_CACHE = WhisperModel(
+                    (os.environ.get("WHISPER_MODEL") or "base").strip() or "base",
+                    device="cpu",
+                    compute_type="int8",
+                )
+                salida = _ejecutar_fw(usar_vad=True)
+            else:
+                print(f"[captura_viral] faster-whisper con VAD falló ({e_vad}); reintentando sin VAD...")
+                salida = []
 
         if not salida:
             print("[captura_viral] faster-whisper sin resultados con VAD; reintentando con vad_filter=False...")
-            salida = _ejecutar_fw(usar_vad=False)
+            try:
+                salida = _ejecutar_fw(usar_vad=False)
+            except Exception as e_novad:
+                msg_nv = str(e_novad).lower()
+                if any(k in msg_nv for k in ("cublas", "cudnn", "cuda", "nvrtc")):
+                    print(f"[captura_viral] Error CUDA sin VAD ({e_novad}); cambiando a CPU/int8...")
+                    _WHISPER_MODEL_CACHE = WhisperModel(
+                        (os.environ.get("WHISPER_MODEL") or "base").strip() or "base",
+                        device="cpu",
+                        compute_type="int8",
+                    )
+                    salida = _ejecutar_fw(usar_vad=False)
+                else:
+                    raise
 
         if salida:
             print(f"[captura_viral] Transcripción exitosa vía faster-whisper local: {len(salida)} segmentos.")
@@ -834,6 +929,54 @@ def transcribir_tramo_audio(
     return _transcribir_con_gemini(fbin, ruta_audio, t_inicio, duracion)
 
 
+def _obtener_duracion_video(fbin: str, ruta_video: str) -> float:
+    """Devuelve la duración en segundos de un archivo de video usando ffprobe o ffmpeg."""
+    if not ruta_video or not os.path.exists(ruta_video):
+        return 0.0
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin and fbin:
+        cand = os.path.join(os.path.dirname(fbin), "ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if os.path.exists(cand):
+            ffprobe_bin = cand
+    if ffprobe_bin:
+        try:
+            r = subprocess.run(
+                [
+                    ffprobe_bin, "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    ruta_video,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            if r.returncode == 0 and (r.stdout or "").strip():
+                val = float(r.stdout.strip().splitlines()[0])
+                if val > 0:
+                    return val
+        except Exception:
+            pass
+    if fbin:
+        try:
+            import re
+
+            r = subprocess.run(
+                [fbin, "-hide_banner", "-i", ruta_video],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+            if m:
+                return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        except Exception:
+            pass
+    return 0.0
+
+
 def _construir_cmd_recorte(
     fbin: str,
     ruta_audio: str,
@@ -843,6 +986,7 @@ def _construir_cmd_recorte(
     visual_src: Optional[str],
     ass_filter: str,
     usar_nvenc: bool = False,
+    dur_visual: float = 0.0,
 ) -> list[str]:
     v_enc = (
         ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-b:v", "0"]
@@ -852,13 +996,21 @@ def _construir_cmd_recorte(
     cmd = [fbin, "-y", "-hide_banner", "-loglevel", "error"]
     if visual_src and os.path.exists(visual_src):
         ext = os.path.splitext(visual_src)[1].lower()
+        tpad_filter = ""
         if ext in (".jpg", ".jpeg", ".png", ".webp"):
             cmd.extend(["-loop", "1", "-i", visual_src])
+        elif dur_visual >= max(1.0, float(t_inicio) + 1.0):
+            # Video dinámico de duración completa (con reloj y barra de progreso en tiempo real):
+            # hacer seek exacto a t_inicio para que la barra y el reloj coincidan al segundo.
+            cmd.extend(["-ss", f"{max(0.0, float(t_inicio)):.3f}", "-i", visual_src])
+            if dur_visual < float(t_inicio) + float(duracion) + 0.5:
+                # Si el clip llega justo al final de la pista, congelar el último frame unos segundos
+                tpad_filter = ",tpad=stop_mode=clone:stop_duration=15"
         else:
-            # IMPORTANTE: NO usar -ss antes de -i en un video de carátula corto en bucle,
-            # porque buscar más allá de su duración produce 0 frames y falla el recorte.
+            # Video de carátula corto en bucle (duración menor que t_inicio):
+            # no usar -ss antes de -i para evitar 0 frames.
             cmd.extend(["-stream_loop", "-1", "-i", visual_src])
-        cmd.extend(["-ss", str(max(0.0, t_inicio)), "-i", ruta_audio])
+        cmd.extend(["-ss", f"{max(0.0, float(t_inicio)):.3f}", "-i", ruta_audio])
         cmd.extend(
             [
                 "-t",
@@ -868,7 +1020,7 @@ def _construir_cmd_recorte(
                 "-map",
                 "1:a:0",
                 "-vf",
-                f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p{ass_filter}",
+                f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2{tpad_filter},format=yuv420p{ass_filter}",
                 *v_enc,
                 "-r",
                 "15",
@@ -884,7 +1036,7 @@ def _construir_cmd_recorte(
         )
     else:
         cmd.extend(["-f", "lavfi", "-i", "color=c=0x0e1224:s=1280x720:r=15"])
-        cmd.extend(["-ss", str(max(0.0, t_inicio)), "-i", ruta_audio])
+        cmd.extend(["-ss", f"{max(0.0, float(t_inicio)):.3f}", "-i", ruta_audio])
         cmd.extend(
             [
                 "-t",
@@ -926,6 +1078,12 @@ def recortar_clip_retroactivo(
     os.makedirs(os.path.dirname(os.path.abspath(ruta_salida)), exist_ok=True)
 
     visual_src = ruta_video if (ruta_video and os.path.exists(ruta_video)) else ruta_imagen_fallback
+    dur_visual = 0.0
+    if visual_src and os.path.exists(visual_src):
+        ext_v = os.path.splitext(visual_src)[1].lower()
+        if ext_v not in (".jpg", ".jpeg", ".png", ".webp"):
+            dur_visual = _obtener_duracion_video(fbin, visual_src)
+            print(f"[captura_viral] Video visual detectado ({os.path.basename(visual_src)}): dur={dur_visual:.1f}s, t_inicio={t_inicio:.1f}s")
     ass_filter = ""
     sub_filter_alt = ""
     tmp_ass_seguro = None
@@ -960,7 +1118,17 @@ def recortar_clip_retroactivo(
 
     try:
         for idx, (v_src, a_flt, use_gpu) in enumerate(intentos, start=1):
-            cmd = _construir_cmd_recorte(fbin, ruta_audio, t_inicio, duracion, ruta_salida, v_src, a_flt, usar_nvenc=use_gpu)
+            cmd = _construir_cmd_recorte(
+                fbin,
+                ruta_audio,
+                t_inicio,
+                duracion,
+                ruta_salida,
+                v_src,
+                a_flt,
+                usar_nvenc=use_gpu,
+                dur_visual=dur_visual if v_src == visual_src else 0.0,
+            )
             try:
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
                 if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
