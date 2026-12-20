@@ -99,7 +99,7 @@ def guardar_audios_registrados(db: dict) -> None:
         print(f"⚠️ Error guardando audios_registrados: {e}")
 
 
-def rotar_audios_limpios(prioridad_ids: list[str] = None, limite_max: int = 50) -> list[str]:
+def rotar_audios_limpios(prioridad_ids: list[str] = None, limite_max: int = 5) -> list[str]:
     """Mantiene en disco y Git solo los `limite_max` audios más recientes en orden cronológico real de YouTube.
     Asegura los metadatos en audios_registrados.json antes de retirar los archivos viejos de Git.
     """
@@ -380,11 +380,9 @@ def ejecutar_ciclo(args) -> bool:
     # 4. Aplicar rotación determinista de caché caliente (Capped a `args.max_cache` audios más recientes)
     eliminados = rotar_audios_limpios(prioridad_ids=prioridad_ids, limite_max=args.max_cache)
 
-    # 4b. Pre-renderizar videos de la cola con GPU (RTX 3060 Ti) si no existen
-    vids_hoy = pre_renderizar_video_meditacion_hoy()
-    for v_h in vids_hoy:
-        if os.path.exists(v_h):
-            subprocess.run([GIT_BIN, "add", v_h], check=False)
+    # 4b. Los videos caratula_*.mp4 NO se suben a Git (pesan ~80 MB c/u y rompen el git clone de Render);
+    # llamada.py los genera automáticamente al vuelo con la fase lunar exacta del día.
+    vids_hoy = []
 
 
     # 5. Sincronización con GitHub si hubo descargas, registros, rotaciones o videos pre-renderizados
@@ -449,7 +447,7 @@ def main():
     parser = argparse.ArgumentParser(description="Centinela local de precarga y rotación de audios de YouTube")
     parser.add_argument("--video", "-v", type=str, help="ID o URL de un video específico a descargar", default="")
     parser.add_argument("--no-push", action="store_true", help="No ejecutar git push al finalizar")
-    parser.add_argument("--max-cache", "-m", type=int, default=50, help="Máximo de audios limpios en caché caliente (default: 50)")
+    parser.add_argument("--max-cache", "-m", type=int, default=5, help="Máximo de audios limpios en caché caliente (default: 5)")
     parser.add_argument("--daemon", "-d", action="store_true", help="Ejecutar en bucle continuo cada N minutos")
     parser.add_argument("--intervalo", "-i", type=int, default=15, help="Minutos entre cada escaneo en modo daemon (default: 15)")
     args = parser.parse_args()

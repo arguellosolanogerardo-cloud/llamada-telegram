@@ -22,7 +22,6 @@ data/meditaciones/*.wav
 data/meditaciones/*.png
 data/meditaciones/*.jpg
 data/meditaciones/*.mp4
-!data/meditaciones/caratula_*.mp4
 data/meditaciones/*.raw
 *.raw
 data/meditaciones/temp_frames/
@@ -30,6 +29,9 @@ data/meditaciones/cola_hoy.json
 data/meditaciones/cola_manana.json
 data/meditaciones/meta_manana.json
 data/asistencias/*.png
+data/asistencias/*.mp3
+data/asistencias/*.wav
+data/asistencias/*.mp4
 data/actas/*.pdf
 *demucs_cache/
 *.tmp.mp3
