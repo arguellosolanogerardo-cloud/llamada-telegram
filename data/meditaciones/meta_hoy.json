@@ -1,9 +1,10 @@
 {
-  "numero": 1079,
+  "numero": 1074,
   "tipo": "MEDITACION",
-  "titulo": "Queremos que piensen , que todo tiempo llega y todo tiempo pasa",
-  "fecha": "06/27/20",
-  "maestro": "Alan",
+  "titulo": "No se dejen llevar por la corriente de maldad",
+  "fecha": "06/05/20",
+  "maestro": "Alaniso",
   "detectado_como": "MEDITACION",
-  "fecha_tarea_admin": "14/12/2026"
+  "fecha_tarea_admin": "19/12/2026",
+  "fecha_iso": "2026-12-19"
 }
