@@ -445,24 +445,69 @@ def generar_subtitulos_ass(segments: list[dict], ruta_ass: str) -> Optional[str]
     return ruta_ass
 
 
-def formatear_transcripcion_expandible(segments: list[dict], t_inicio: float) -> str:
-    """Formatea los segmentos con [MM:SS] dentro de un blockquote expandible HTML para Telegram."""
+def compactar_segmentos_transcripcion(
+    segments: list[dict],
+    t_inicio: float,
+    max_bloque_seg: float = 18.0,
+    max_bloque_chars: int = 240,
+) -> list[str]:
+    """Agrupa fragmentos cortos de karaoke (1-3s) en bloques legibles con [MM:SS]
+    para que clips largos quepan completos en una sola ventana expandible de Telegram."""
     if not segments:
-        return ""
-    lineas = []
+        return []
+    bloques = []
+    bloque_inicio = None
+    bloque_partes = []
+    bloque_len = 0
+
+    def _vaciar():
+        nonlocal bloque_inicio, bloque_partes, bloque_len
+        if bloque_inicio is None or not bloque_partes:
+            return
+        marca = formatear_mm_ss(bloque_inicio)
+        bloques.append(f"[{marca}] {' '.join(bloque_partes)}")
+        bloque_inicio = None
+        bloque_partes = []
+        bloque_len = 0
+
     for seg in segments:
-        txt = str(seg.get("text") or "").strip()
+        txt = " ".join(str(seg.get("text") or "").split())
         if not txt:
             continue
-        marca = formatear_mm_ss(float(t_inicio) + float(seg.get("start", 0.0)))
-        lineas.append(f"[{marca}] {html.escape(txt)}")
-    if not lineas:
+        abs_start = max(0.0, float(t_inicio) + float(seg.get("start", 0.0)))
+        if bloque_inicio is None:
+            bloque_inicio = abs_start
+            bloque_partes = [txt]
+            bloque_len = len(txt)
+            continue
+        if (abs_start - bloque_inicio) >= max_bloque_seg or (bloque_len + 1 + len(txt)) > max_bloque_chars:
+            _vaciar()
+            bloque_inicio = abs_start
+            bloque_partes = [txt]
+            bloque_len = len(txt)
+        else:
+            bloque_partes.append(txt)
+            bloque_len += 1 + len(txt)
+
+    _vaciar()
+    return bloques
+
+
+def formatear_transcripcion_expandible(segments: list[dict], t_inicio: float) -> str:
+    """Formatea los segmentos agrupados con [MM:SS] dentro de UNA sola caja expandible HTML para Telegram."""
+    lineas_raw = compactar_segmentos_transcripcion(segments, t_inicio)
+    if not lineas_raw:
         return ""
-    cuerpo = "\n".join(lineas)
-    # Límite de mensaje de texto en Telegram: 4096 caracteres
-    max_cuerpo = 3800
-    if len(cuerpo) > max_cuerpo:
-        cuerpo = cuerpo[: max_cuerpo - 3].rstrip() + "..."
+    cuerpo_plano = "\n".join(lineas_raw)
+    # Límite de texto visible en 1 solo mensaje de Telegram: 4096 caracteres
+    max_cuerpo = 3900
+    if len(cuerpo_plano) > max_cuerpo:
+        corte = cuerpo_plano.rfind("\n", 0, max_cuerpo - 1)
+        if corte < int(max_cuerpo * 0.6):
+            sp = cuerpo_plano.rfind(" ", 0, max_cuerpo - 1)
+            corte = sp if sp > int(max_cuerpo * 0.6) else (max_cuerpo - 1)
+        cuerpo_plano = cuerpo_plano[:corte].rstrip() + "…"
+    cuerpo = html.escape(cuerpo_plano)
     return f"📝 <b>Texto del clip</b> (toca para expandir):\n<blockquote expandable>{cuerpo}</blockquote>"
 
 
