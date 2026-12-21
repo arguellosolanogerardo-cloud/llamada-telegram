@@ -1,16 +1,20 @@
 name: Aviso Previo Videollamada (7:26 PM)
 
 on:
-  schedule:
-    # 7:26 PM Colombia (UTC-5) = 00:26 UTC del día siguiente
-    - cron: '26 0 * * *'
+  # Schedule de GitHub Actions DESACTIVADO: los crons gratuitos a las 00:xx UTC sufren retrasos
+  # de 4-6 horas y disparaban el aviso pasada la medianoche (00:22 / 00:56 AM Colombia).
+  # Disparo oficial: cron-job.org -> workflow_dispatch exacto a las 7:26 PM Colombia.
   workflow_dispatch:
     inputs:
       forzar:
-        description: 'Forzar reenvío aunque ya se haya enviado hoy (true/false)'
+        description: 'Forzar reenvío aunque ya se haya enviado hoy o fuera de horario (true/false)'
         required: false
         default: 'false'
         type: string
+
+concurrency:
+  group: aviso-previo-diario
+  cancel-in-progress: false
 
 jobs:
   enviar-aviso-previo:

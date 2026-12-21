@@ -1349,10 +1349,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
         if self.path in ("/aviso", "/aviso_previo", "/recordatorio"):
             m_id = enviar_aviso_preparacion_sala()
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok", "message_id": m_id}).encode())
+            razon = None
+            if not m_id:
+                razon = "fuera_de_ventana" if not esta_en_ventana_aviso_previo() else "ya_enviado_hoy"
+            self._send_json(200, {"status": "ok", "message_id": m_id, "skipped_reason": razon})
             return
         if self.path in ("/radar", "/escanear", "/scan"):
             _vigilar_tarea_hoy_en_segundo_plano()
@@ -1818,10 +1818,10 @@ class HealthHandler(BaseHTTPRequestHandler):
                 return
         if self.path in ("/aviso", "/aviso_previo", "/recordatorio"):
             m_id = enviar_aviso_preparacion_sala()
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok", "message_id": m_id}).encode())
+            razon = None
+            if not m_id:
+                razon = "fuera_de_ventana" if not esta_en_ventana_aviso_previo() else "ya_enviado_hoy"
+            self._send_json(200, {"status": "ok", "message_id": m_id, "skipped_reason": razon})
             return
         if self.path in ("/tarea", "/set_tarea"):
             try:
@@ -2508,49 +2508,163 @@ def generar_banner_aviso_previo(ruta_salida: str, info_tarea: dict = None) -> st
 
 
 _LOCK_AVISO = threading.Lock()
+_GITHUB_AVISO_SYNC_LOCK = threading.Lock()
 _FECHA_ULTIMO_AVISO_AUTO: str | None = None
 RUTA_ULTIMO_AVISO = os.path.join("data", "meditaciones", "ultimo_aviso_previo.json")
+GITHUB_RAW_ULTIMO_AVISO = "https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/ultimo_aviso_previo.json"
+
+# Ventana estricta permitida para envío automático del aviso previo (Colombia UTC-5):
+# 7:20 PM (19:20) a 7:50 PM (19:50). Bloquea cualquier disparo tardío o fuera de horario (ej. medianoche).
+AVISO_VENTANA_INICIO_MIN = 19 * 60 + 20
+AVISO_VENTANA_FIN_MIN = 19 * 60 + 50
 
 
-def _cargar_fecha_ultimo_aviso() -> str | None:
-    """Lee del disco la fecha del último aviso enviado para no repetir tras reinicios."""
+def esta_en_ventana_aviso_previo(ahora: datetime | None = None) -> bool:
+    """Retorna True únicamente si la hora actual en Colombia está entre 7:20 PM y 7:50 PM."""
+    tz_col = ZoneInfo("America/Bogota")
+    dt = ahora.astimezone(tz_col) if ahora is not None else datetime.now(tz_col)
+    minutos = dt.hour * 60 + dt.minute
+    return AVISO_VENTANA_INICIO_MIN <= minutos <= AVISO_VENTANA_FIN_MIN
+
+
+def _cargar_fecha_ultimo_aviso_remoto() -> str | None:
+    """Consulta la fecha del último aviso en GitHub (API sin caché si hay token, o raw con cache-buster)
+    para evitar duplicados entre Render y GitHub Actions."""
+    gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if gh_token:
+        try:
+            import base64
+            api_url = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/contents/data/meditaciones/ultimo_aviso_previo.json"
+            req_api = urllib.request.Request(api_url, headers={
+                "Authorization": f"Bearer {gh_token}",
+                "Accept": "application/vnd.github.v3+json",
+                "User-Agent": "BotAvisoPrevio"
+            })
+            with urllib.request.urlopen(req_api, timeout=5) as resp:
+                api_data = json.loads(resp.read().decode("utf-8"))
+                raw_b64 = api_data.get("content", "")
+                if raw_b64:
+                    parsed = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                    if isinstance(parsed, dict) and parsed.get("fecha"):
+                        return str(parsed["fecha"])
+        except Exception:
+            pass
+    try:
+        url_nocache = f"{GITHUB_RAW_ULTIMO_AVISO}?t={int(time.time() // 30)}"
+        req = urllib.request.Request(url_nocache, headers={"User-Agent": "BotAvisoPrevio"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+            if isinstance(parsed, dict) and parsed.get("fecha"):
+                return str(parsed["fecha"])
+    except Exception:
+        pass
+    return None
+
+
+def _cargar_fecha_ultimo_aviso(incluir_remoto: bool = True) -> str | None:
+    """Lee del disco (y opcionalmente de GitHub) la fecha del último aviso enviado para no repetir tras reinicios."""
+    fecha_local = None
     if os.path.exists(RUTA_ULTIMO_AVISO):
         try:
             with open(RUTA_ULTIMO_AVISO, "r", encoding="utf-8") as f:
                 d = json.load(f)
-                return d.get("fecha")
+                if isinstance(d, dict) and d.get("fecha"):
+                    fecha_local = str(d["fecha"])
         except Exception:
             pass
-    return None
+
+    if incluir_remoto:
+        fecha_remota = _cargar_fecha_ultimo_aviso_remoto()
+        if fecha_remota and (not fecha_local or fecha_remota > fecha_local):
+            return fecha_remota
+    return fecha_local
 
 
-def _guardar_fecha_ultimo_aviso(fecha: str, msg_id: int | None = None) -> None:
-    """Persiste en disco la fecha del aviso enviado con timestamp y message_id."""
+def _sincronizar_github_ultimo_aviso(payload_aviso: dict) -> bool:
+    """Persiste ultimo_aviso_previo.json en GitHub si hay GITHUB_TOKEN (útil en Render con disco efímero)."""
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if not token:
+        return False
+    url = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/contents/data/meditaciones/ultimo_aviso_previo.json"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "BotAvisoPrevio"
+    }
+    with _GITHUB_AVISO_SYNC_LOCK:
+        import base64
+        try:
+            sha = None
+            try:
+                req_get = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req_get, timeout=8) as resp:
+                    sha = json.loads(resp.read().decode("utf-8")).get("sha")
+            except Exception:
+                pass
+            contenido_b64 = base64.b64encode(json.dumps(payload_aviso, indent=2).encode("utf-8")).decode("utf-8")
+            body = {
+                "message": "chore(aviso): sincronizar ultimo_aviso_previo.json [skip ci] [skip render]",
+                "content": contenido_b64,
+            }
+            if sha:
+                body["sha"] = sha
+            req_put = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", **headers},
+                method="PUT"
+            )
+            with urllib.request.urlopen(req_put, timeout=10) as resp:
+                return resp.status in (200, 201)
+        except Exception as e:
+            log_debug(f"Nota sincronizando ultimo_aviso_previo con GitHub: {e}")
+            return False
+
+
+def _guardar_fecha_ultimo_aviso(fecha: str, msg_id: int | None = None, sincronizar_remoto: bool = True) -> None:
+    """Persiste en disco (y opcionalmente en GitHub) la fecha del aviso enviado con timestamp y message_id."""
+    payload_aviso = {
+        "fecha": fecha,
+        "timestamp": datetime.now(ZoneInfo("America/Bogota")).isoformat(),
+        "message_id": msg_id
+    }
     try:
         os.makedirs(os.path.dirname(RUTA_ULTIMO_AVISO), exist_ok=True)
         with open(RUTA_ULTIMO_AVISO, "w", encoding="utf-8") as f:
-            json.dump({
-                "fecha": fecha,
-                "timestamp": datetime.now(ZoneInfo("America/Bogota")).isoformat(),
-                "message_id": msg_id
-            }, f, indent=2)
+            json.dump(payload_aviso, f, indent=2)
     except Exception as e:
         log_debug(f"Error guardando fecha de ultimo aviso en disco: {e}")
+    if sincronizar_remoto and not os.environ.get("GITHUB_ACTIONS"):
+        threading.Thread(target=_sincronizar_github_ultimo_aviso, args=(payload_aviso,), daemon=True).start()
 
 
-def enviar_aviso_preparacion_sala(target_chat_id=None, forzar=False) -> int | None:
-    """Envía el aviso previo. Sin `forzar`, solo se envía una vez por día (Colombia)."""
+def enviar_aviso_preparacion_sala(target_chat_id=None, forzar=False, ahora_col: datetime | None = None) -> int | None:
+    """Envía el aviso previo de preparación (7:26 PM Colombia).
+    Sin `forzar`:
+      1. Exige estrictamente horario Colombia entre 7:20 PM y 7:50 PM (bloquea disparos tardíos/medianoche).
+      2. Solo se envía una vez por día verificando memoria, disco y GitHub.
+    """
     global _FECHA_ULTIMO_AVISO_AUTO
     cid = target_chat_id or CHAT_ID
     if not cid:
         log_debug("Aviso previo: CHAT_ID no configurado")
         return None
 
-    fecha_hoy = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d")
+    tz_col = ZoneInfo("America/Bogota")
+    dt_col = ahora_col.astimezone(tz_col) if ahora_col is not None else datetime.now(tz_col)
+    fecha_hoy = dt_col.strftime("%Y-%m-%d")
+
+    if not forzar and not esta_en_ventana_aviso_previo(dt_col):
+        log_debug(
+            f"Aviso previo bloqueado: hora actual Colombia ({dt_col.strftime('%H:%M')}) "
+            f"fuera de la ventana permitida (19:20-19:50)."
+        )
+        return None
+
     with _LOCK_AVISO:
-        fecha_disco = _cargar_fecha_ultimo_aviso()
-        if not forzar and (_FECHA_ULTIMO_AVISO_AUTO == fecha_hoy or fecha_disco == fecha_hoy):
-            log_debug("Aviso previo ya enviado hoy (memoria o disco); se omite duplicado")
+        fecha_registrada = _cargar_fecha_ultimo_aviso(incluir_remoto=True)
+        if not forzar and (_FECHA_ULTIMO_AVISO_AUTO == fecha_hoy or fecha_registrada == fecha_hoy):
+            log_debug("Aviso previo ya enviado hoy (memoria, disco o GitHub); se omite duplicado")
             return None
         m_id = _enviar_aviso_preparacion_sala_impl(cid)
         if m_id:
@@ -3750,11 +3864,12 @@ def escuchar_comandos() -> None:
             try:
                 ahora = datetime.now(tz_col)
                 minutos = ahora.hour * 60 + ahora.minute
-                # Ventana: 7:26 PM - 7:45 PM (si Render despierta tarde por ping cada 10 min, aún alcanza antes de las 7:56 PM)
-                en_ventana = (19 * 60 + 26) <= minutos <= (19 * 60 + 45)
+                # Respaldo de seguridad en Render: 7:30 PM - 7:45 PM (da margen de 4 min a cron-job.org / GitHub Actions a las 7:26 PM
+                # para evitar envíos simultáneos duplicados; solo actúa si el disparo principal falló).
+                en_ventana = (19 * 60 + 30) <= minutos <= (19 * 60 + 45)
                 ya_enviado = (
                     _FECHA_ULTIMO_AVISO_AUTO == ahora.strftime("%Y-%m-%d")
-                    or _cargar_fecha_ultimo_aviso() == ahora.strftime("%Y-%m-%d")
+                    or _cargar_fecha_ultimo_aviso(incluir_remoto=True) == ahora.strftime("%Y-%m-%d")
                 )
                 if en_ventana and not ya_enviado and time.time() - ultimo_intento >= 60:
                     ultimo_intento = time.time()
@@ -5020,13 +5135,17 @@ def escuchar_comandos() -> None:
 if __name__ == "__main__":
     if "--aviso" in sys.argv:
         forzar = "--forzar" in sys.argv
+        if not forzar and not esta_en_ventana_aviso_previo():
+            hora_col = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M")
+            print(f"⏭️ Aviso previo omitido: hora Colombia ({hora_col}) fuera de la ventana permitida (19:20-19:50).")
+            sys.exit(0)
         m_id = enviar_aviso_preparacion_sala(forzar=forzar)
         if m_id:
             print(f"✅ Aviso previo enviado correctamente (message_id={m_id}).")
             sys.exit(0)
         else:
             fecha_hoy = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d")
-            if not forzar and _cargar_fecha_ultimo_aviso() == fecha_hoy:
+            if not forzar and _cargar_fecha_ultimo_aviso(incluir_remoto=True) == fecha_hoy:
                 print(f"ℹ️ Aviso previo ya había sido enviado hoy ({fecha_hoy}).")
                 sys.exit(0)
             print("❌ No se pudo enviar el aviso previo.")
