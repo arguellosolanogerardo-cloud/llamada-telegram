@@ -73,6 +73,23 @@ class TestRadarAntiDuplicados(unittest.TestCase):
             self.assertIn(vid_test, _VIDEOS_VISTOS_MEMORIA)
             self.assertNotIn(vid_test, _VIDEOS_EN_PROCESO)
 
+    def test_precarga_audio_omitida_en_render_para_evitar_oom(self):
+        """En Render (512 MB RAM), precargar_audio_segundo_plano no debe lanzar hilos de yt-dlp/ffmpeg."""
+        with patch.dict(os.environ, {"RENDER": "true"}):
+            with patch("threading.Thread") as mock_thread:
+                radar_youtube.precargar_audio_segundo_plano("MohAUFtPS2U", "EMISION 4 HORAS")
+                mock_thread.assert_not_called()
+
+    def test_guardar_vistos_preserva_orden_y_videos_recientes_al_recortar(self):
+        """guardar_vistos no debe descartar videos recién agregados al recortar a los últimos 150."""
+        lista_larga = [f"OLD_{i:03d}" for i in range(180)] + ["MohAUFtPS2U"]
+        radar_youtube.guardar_vistos(lista_larga)
+        with open(self.temp_db, "r", encoding="utf-8") as f:
+            guardados = json.load(f)
+        self.assertEqual(len(guardados), 150)
+        self.assertEqual(guardados[-1], "MohAUFtPS2U")
+        self.assertNotIn("OLD_000", guardados)
+
 
 if __name__ == "__main__":
     unittest.main()

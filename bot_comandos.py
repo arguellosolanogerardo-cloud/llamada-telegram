@@ -1366,8 +1366,13 @@ class HealthHandler(BaseHTTPRequestHandler):
                     self.wfile.write(json.dumps({"status": "ok", "anunciados": 0, "cooldown": True}).encode())
                     return
                 _ULTIMO_SCAN_RADAR = ahora_ts
-                from radar_youtube import chequear_canales
-                cant = chequear_canales(enviar_mensaje, CHAT_ID, bot_enviar_foto_func=enviar_foto)
+                from radar_youtube import chequear_canales, esta_inicializado
+                cant = chequear_canales(
+                    enviar_mensaje,
+                    CHAT_ID,
+                    bot_enviar_foto_func=enviar_foto,
+                    es_arranque=(not esta_inicializado()),
+                )
                 self.send_response(200)
                 self.send_header("Content-type", "application/json")
                 self.end_headers()
@@ -1793,8 +1798,13 @@ class HealthHandler(BaseHTTPRequestHandler):
                     self.wfile.write(json.dumps({"status": "ok", "anunciados": 0, "cooldown": True}).encode())
                     return
                 _ULTIMO_SCAN_RADAR = ahora_ts
-                from radar_youtube import chequear_canales
-                cant = chequear_canales(enviar_mensaje, CHAT_ID, bot_enviar_foto_func=enviar_foto)
+                from radar_youtube import chequear_canales, esta_inicializado
+                cant = chequear_canales(
+                    enviar_mensaje,
+                    CHAT_ID,
+                    bot_enviar_foto_func=enviar_foto,
+                    es_arranque=(not esta_inicializado()),
+                )
                 self.send_response(200)
                 self.send_header("Content-type", "application/json")
                 self.end_headers()

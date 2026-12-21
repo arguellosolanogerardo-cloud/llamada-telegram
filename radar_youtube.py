@@ -43,8 +43,15 @@ GITHUB_RAW_VISTOS = "https://raw.githubusercontent.com/arguellosolanogerardo-clo
 # Candados y conjuntos en memoria para evitar colisiones y publicaciones duplicadas por concurrencia
 _RADAR_LOCK = threading.Lock()
 _MEMORIA_LOCK = threading.Lock()
+_GITHUB_SYNC_LOCK = threading.Lock()
 _VIDEOS_EN_PROCESO = set()
 _VIDEOS_VISTOS_MEMORIA = set()
+_RADAR_INICIALIZADO = False
+
+
+def esta_inicializado() -> bool:
+    """Indica si el radar ya completó su sincronización inicial de arranque en este proceso."""
+    return _RADAR_INICIALIZADO
 
 
 def cargar_vistos() -> list:
@@ -116,24 +123,36 @@ def guardar_vistos(vistos: list) -> None:
     global _VIDEOS_VISTOS_MEMORIA
     try:
         os.makedirs(os.path.dirname(RADAR_DB_PATH), exist_ok=True)
-        unicos = []
+        # Preservar el orden cronológico de `vistos` (los más recientes al final)
+        # para que el recorte [-150:] jamás descarte videos recién anunciados.
+        vistos_ord = []
+        vistos_set = set()
+        for x in vistos:
+            sx = str(x)
+            if sx and sx not in vistos_set:
+                vistos_set.add(sx)
+                vistos_ord.append(sx)
+
         with _MEMORIA_LOCK:
-            for x in vistos:
-                _VIDEOS_VISTOS_MEMORIA.add(str(x))
-            for x in _VIDEOS_VISTOS_MEMORIA:
-                if x not in unicos:
-                    unicos.append(x)
+            extras = [sx for sx in _VIDEOS_VISTOS_MEMORIA if sx and sx not in vistos_set]
+            for sx in vistos_ord:
+                _VIDEOS_VISTOS_MEMORIA.add(sx)
+
+        # Colocar primero los extras previos en memoria y al final los más recientes
+        unicos = extras + vistos_ord
         with open(RADAR_DB_PATH, "w", encoding="utf-8") as f:
             json.dump(unicos[-150:], f, indent=2)
     except Exception as e:
         print("Nota guardando radar_vistos:", e)
 
 
-def sincronizar_github_vistos(vistos: list) -> None:
+def sincronizar_github_vistos(vistos: list) -> bool:
     """Sincroniza la lista de videos vistos directamente con el repositorio de GitHub si hay token configurado."""
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     if not token:
-        return
+        print("ℹ️ Radar YouTube: GITHUB_TOKEN no configurado; radar_vistos.json solo se guarda localmente.")
+        return False
+
     repo = "arguellosolanogerardo-cloud/llamada-telegram"
     url = f"https://api.github.com/repos/{repo}/contents/data/radar_vistos.json"
     headers = {
@@ -141,40 +160,79 @@ def sincronizar_github_vistos(vistos: list) -> None:
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "BotRadarYouTube"
     }
-    try:
-        req_get = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req_get, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            sha = data.get("sha")
 
+    with _GITHUB_SYNC_LOCK:
         import base64
-        unicos = []
-        for x in vistos:
-            if x not in unicos:
-                unicos.append(x)
-        contenido_str = json.dumps(unicos[-100:], indent=2)
-        contenido_b64 = base64.b64encode(contenido_str.encode("utf-8")).decode("utf-8")
-        payload = {
-            "message": "chore(radar): sincronizar radar_vistos.json [skip ci] [skip render]",
-            "content": contenido_b64,
-            "sha": sha
-        }
-        req_put = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers},
-            method="PUT"
-        )
-        with urllib.request.urlopen(req_put, timeout=10) as resp:
-            if resp.status in (200, 201):
-                print("📡 Radar YouTube: Sincronizado automáticamente con GitHub repo.")
-    except Exception as e:
-        print("Nota sincronizando radar con GitHub:", e)
+        for intento in range(2):
+            try:
+                sha = None
+                remotos = []
+                req_get = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req_get, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    sha = data.get("sha")
+                    raw_b64 = data.get("content", "")
+                    if raw_b64:
+                        parsed = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                        if isinstance(parsed, list):
+                            remotos = [str(x) for x in parsed]
 
+                # Fusionar preservando orden cronológico (remotos antiguos + nuevos al final)
+                unicos = []
+                seen = set()
+                for x in remotos + [str(v) for v in vistos]:
+                    if x and x not in seen:
+                        seen.add(x)
+                        unicos.append(x)
+
+                contenido_str = json.dumps(unicos[-150:], indent=2)
+                contenido_b64 = base64.b64encode(contenido_str.encode("utf-8")).decode("utf-8")
+                payload = {
+                    "message": "chore(radar): sincronizar radar_vistos.json [skip ci] [skip render]",
+                    "content": contenido_b64,
+                }
+                if sha:
+                    payload["sha"] = sha
+                req_put = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **headers},
+                    method="PUT"
+                )
+                with urllib.request.urlopen(req_put, timeout=10) as resp:
+                    if resp.status in (200, 201):
+                        print("📡 Radar YouTube: Sincronizado automáticamente con GitHub repo.")
+                        return True
+            except urllib.error.HTTPError as e_http:
+                if e_http.code == 409 and intento == 0:
+                    time.sleep(1)
+                    continue
+                print(f"⚠️ Error HTTP {e_http.code} sincronizando radar con GitHub: {e_http.reason}")
+                return False
+            except Exception as e:
+                print("Nota sincronizando radar con GitHub:", e)
+                return False
+    return False
+
+
+def _es_entorno_render() -> bool:
+    """Detecta si el proceso corre en Render (contenedor con 512 MB RAM y disco efímero)."""
+    return bool(
+        os.environ.get("RENDER")
+        or os.environ.get("RENDER_SERVICE_ID")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+    )
 
 
 def precargar_audio_segundo_plano(vid: str, titulo: str = "") -> None:
-    """Pre-extrae el audio MP3 en segundo plano tan pronto se anuncia el video."""
+    """Pre-extrae el audio MP3 en segundo plano tan pronto se anuncia el video.
+    En Render se omite para evitar OOM (512 MB RAM) con transmisiones largas;
+    el centinela local (media-cache) se encarga de la precarga de MP3.
+    """
+    if _es_entorno_render():
+        print(f"ℹ️ Radar YouTube: Omitiendo precarga pesada de audio en Render ({vid}); lo gestiona media-cache.")
+        return
+
     def _run():
         try:
             from bot_comandos import descargar_audio_youtube_robusto
@@ -517,7 +575,7 @@ def es_programado_futuro(pub_txt: str) -> bool:
 
 
 def es_antiguo_explicito(pub_txt: str) -> bool:
-    """Evalúa si el texto de tiempo indica explícitamente que el video tiene más de 24 horas (días, semanas, meses, años o > 24h)."""
+    """Evalúa si el texto de tiempo indica explícitamente que el video tiene más de 2 horas (días, semanas, meses, años o > 2h)."""
     if not pub_txt:
         return False
     txt = pub_txt.lower().strip()
@@ -534,13 +592,13 @@ def es_antiguo_explicito(pub_txt: str) -> bool:
         return True
     m_horas = re.search(r'(?:hace\s*|streamed\s*)?(\d+)\s*(?:hora|horas|hour|hours|h|hr|hrs)\b', txt)
     if m_horas:
-        return int(m_horas.group(1)) > 24
+        return int(m_horas.group(1)) > 2
     return False
 
 
 def evaluar_recencia_texto(pub_txt: str) -> bool:
     """Evalúa de forma robusta si un texto relativo de tiempo (en español o inglés)
-    corresponde a una publicación reciente (dentro de las últimas 24 horas)."""
+    corresponde a una publicación reciente (dentro de las últimas 2 horas)."""
     if not pub_txt:
         return False
     txt = pub_txt.lower().strip()
@@ -555,11 +613,11 @@ def evaluar_recencia_texto(pub_txt: str) -> bool:
     if any(w in txt for w in inmediatos) or re.search(r'\b\d+\s*(?:s|sec|seg|m|min)\b', txt):
         return True
 
-    # Horas: "hace 1 hora", "hace 8 horas", "hace 1 h", "1 hour ago", "1h ago", "streamed 1 hr ago"
+    # Horas: "hace 1 hora", "hace 2 horas", "hace 1 h", "1 hour ago", "1h ago", "streamed 1 hr ago"
     m_horas = re.search(r'(?:hace\s*|streamed\s*)?(\d+)\s*(?:hora|horas|hour|hours|h|hr|hrs)\b', txt)
     if m_horas:
         horas = int(m_horas.group(1))
-        return horas <= 24
+        return horas <= 2
 
     return False
 
@@ -649,9 +707,18 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                         nuevos_vistos.append(vid)
                         continue
 
-                    # Si ya se anunciaron 2 videos de este canal en este ciclo, registrar el resto en silencio
+                    # En arranque del bot (deploy/reinicio/despertar de Render con disco efímero):
+                    # Registrar en silencio los videos ya existentes en el feed para blindar contra
+                    # bucles infinitos de anuncios duplicados si Render se reinicia o no tiene GITHUB_TOKEN.
+                    if es_arranque:
+                        with _MEMORIA_LOCK:
+                            _VIDEOS_VISTOS_MEMORIA.add(vid)
+                        nuevos_vistos.append(vid)
+                        continue
+
+                    # Si ya se anunció 1 video de este canal en este ciclo, registrar el resto en silencio
                     # para evitar ráfagas o spam por subidas por lotes o archivos históricos
-                    if anunciados_canal >= 2:
+                    if anunciados_canal >= 1:
                         with _MEMORIA_LOCK:
                             _VIDEOS_VISTOS_MEMORIA.add(vid)
                         nuevos_vistos.append(vid)
@@ -661,11 +728,8 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                     if es_programado_futuro(pub_txt):
                         continue
 
-                    # Criterio robusto de novedad:
-                    # Ventana de 24 horas (86400s) tanto en arranque como en operación normal.
-                    # Así, si Render estuvo dormido o se redeployó después de publicarse un video,
-                    # al despertar lo detectará y anunciará en lugar de tragarlo en silencio.
-                    limite_seg = 86400  # 24 horas de ventana de novedad constante
+                    # Criterio robusto de novedad: ventana de 2 horas (7200s) en operación normal
+                    limite_seg = 7200  # 2 horas de ventana de novedad constante
                     es_reciente = False
                     if dt_pub:
                         segundos = (ahora_utc - dt_pub).total_seconds()
@@ -763,7 +827,6 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                             nuevos_vistos.append(vid)
                             # Guardar inmediatamente en disco para que ningún otro proceso lo duplique
                             guardar_vistos(nuevos_vistos)
-                            threading.Thread(target=sincronizar_github_vistos, args=(nuevos_vistos,), daemon=True).start()
                             precargar_audio_segundo_plano(vid, datos.get("titulo", ""))
 
                         # Pausa de 3 segundos entre anuncios para evitar rate-limits de Telegram
@@ -778,7 +841,11 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
         if len(nuevos_vistos) > len(vistos):
             guardar_vistos(nuevos_vistos)
             if anunciados > 0:
-                threading.Thread(target=sincronizar_github_vistos, args=(nuevos_vistos,), daemon=True).start()
+                sincronizar_github_vistos(nuevos_vistos)
+
+        if es_arranque:
+            global _RADAR_INICIALIZADO
+            _RADAR_INICIALIZADO = True
 
         return anunciados
     finally:
