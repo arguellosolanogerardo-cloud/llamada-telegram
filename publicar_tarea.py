@@ -3,6 +3,7 @@ import sys
 import re
 import json
 import urllib.request
+import urllib.error
 from datetime import datetime, timedelta, timezone
 try:
     from zoneinfo import ZoneInfo
@@ -75,6 +76,31 @@ def extraer_fecha_de_texto(texto: str, fecha_referencia: datetime = None) -> str
 
 
 
+RUTA_USUARIOS_SIN_PRIVADO = os.path.join("data", "usuarios_sin_privado.json")
+
+
+def _registrar_usuario_sin_privado(chat_id: int | str) -> None:
+    """Persiste usuarios que bloquearon el bot o no tienen chat privado activo (HTTP 400/403)."""
+    try:
+        uid_str = str(chat_id).strip()
+        if not uid_str or uid_str.startswith("-"):
+            return
+        os.makedirs(os.path.dirname(RUTA_USUARIOS_SIN_PRIVADO), exist_ok=True)
+        existentes = set()
+        if os.path.exists(RUTA_USUARIOS_SIN_PRIVADO):
+            try:
+                with open(RUTA_USUARIOS_SIN_PRIVADO, "r", encoding="utf-8") as fr:
+                    existentes = set(str(x) for x in json.load(fr))
+            except Exception:
+                pass
+        if uid_str not in existentes:
+            existentes.add(uid_str)
+            with open(RUTA_USUARIOS_SIN_PRIVADO, "w", encoding="utf-8") as fw:
+                json.dump(sorted(list(existentes)), fw, indent=2)
+    except Exception:
+        pass
+
+
 def enviar_mensaje(chat_id: int | str, texto: str, reply_markup: dict = None) -> bool:
     if not BOT_TOKEN:
         print("BOT_TOKEN no configurado.")
@@ -92,6 +118,40 @@ def enviar_mensaje(chat_id: int | str, texto: str, reply_markup: dict = None) ->
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status == 200
+    except urllib.error.HTTPError as e_http:
+        err_body = ""
+        try:
+            err_body = e_http.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        low_err = err_body.lower()
+        es_inaccesible = (
+            e_http.code == 403
+            or (e_http.code == 400 and any(k in low_err for k in (
+                "chat not found",
+                "user not found",
+                "bot can't initiate",
+                "bot was blocked",
+                "user is deactivated",
+            )))
+        )
+        if es_inaccesible:
+            _registrar_usuario_sin_privado(chat_id)
+            return False
+        if "parse_mode" in payload and any(k in low_err for k in ("can't parse entities", "parse_mode", "entity")):
+            try:
+                payload.pop("parse_mode", None)
+                req2 = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req2, timeout=15) as r2:
+                    return r2.status == 200
+            except Exception:
+                pass
+        print(f"Error enviando mensaje a {chat_id}: HTTP {e_http.code} {err_body[:120]}")
+        return False
     except Exception as e:
         print(f"Error enviando mensaje a {chat_id}:", e)
         return False
@@ -1180,11 +1240,13 @@ def publicar_tarea_dia(parametro: str, fecha_param: str = None, msg_id_audio: in
                 except Exception:
                     pass
             enviados_priv = 0
+            omitidos_priv = 0
 
             for uid, datos in usuarios.items():
                 if str(uid) == str(CHAT_ID):
                     continue
                 if str(uid) in sin_priv:
+                    omitidos_priv += 1
                     continue
                 try:
                     if int(str(uid)) <= 0:
@@ -1228,7 +1290,9 @@ def publicar_tarea_dia(parametro: str, fecha_param: str = None, msg_id_audio: in
 
                 if enviar_mensaje(uid, texto_priv, reply_markup=teclado_priv):
                     enviados_priv += 1
-            print(f"✅ Notificaciones privadas de tarea enviadas a {enviados_priv} miembros con formato oficial de alerta y botones.")
+                else:
+                    omitidos_priv += 1
+            print(f"✅ Notificaciones privadas de tarea enviadas a {enviados_priv} miembros ({omitidos_priv} sin chat privado activo omitidos).")
         except Exception as e:
             print("Nota enviando notificaciones privadas:", e)
 

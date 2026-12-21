@@ -111,6 +111,51 @@ class TestRenderOptimization(unittest.TestCase):
             self.assertIn("data/meditaciones/yt_clean_BBBBBBBBBBB.mp3", tree_files)
             self.assertIn("media_cache_manifest.json", tree_files)
 
+    def test_safe_http_server_swallows_broken_pipe_cleanly(self):
+        """_SafeThreadingHTTPServer debe ignorar BrokenPipeError/ConnectionResetError sin imprimir tracebacks."""
+        import io
+        import contextlib
+        import bot_comandos
+
+        srv = bot_comandos._SafeThreadingHTTPServer(("127.0.0.1", 0), bot_comandos.HealthHandler)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                try:
+                    raise BrokenPipeError(32, "Broken pipe")
+                except BrokenPipeError:
+                    srv.handle_error(None, ("127.0.0.1", 9999))
+            self.assertEqual(buf.getvalue(), "")
+        finally:
+            srv.server_close()
+
+    def test_publicar_tarea_registers_unreachable_users_on_400_403(self):
+        """publicar_tarea.enviar_mensaje debe registrar usuarios con 400 chat not found / 403 blocked."""
+        import io
+        import json
+        import urllib.error
+        from unittest.mock import patch
+        import publicar_tarea
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta_tmp = Path(tmp) / "usuarios_sin_privado.json"
+            err_400 = urllib.error.HTTPError(
+                url="https://api.telegram.org/botX/sendMessage",
+                code=400,
+                msg="Bad Request",
+                hdrs={},
+                fp=io.BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}'),
+            )
+            with patch.object(publicar_tarea, "BOT_TOKEN", "123:TEST"), \
+                 patch.object(publicar_tarea, "RUTA_USUARIOS_SIN_PRIVADO", str(ruta_tmp)), \
+                 patch("urllib.request.urlopen", side_effect=err_400):
+                ok = publicar_tarea.enviar_mensaje(5144587486, "hola")
+
+            self.assertFalse(ok)
+            self.assertTrue(ruta_tmp.exists())
+            guardados = json.loads(ruta_tmp.read_text(encoding="utf-8"))
+            self.assertIn("5144587486", guardados)
+
 
 if __name__ == "__main__":
     unittest.main()

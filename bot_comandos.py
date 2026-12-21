@@ -1037,12 +1037,27 @@ _ESTADO_REPRODUCCION_VIVO = {
 _COLA_CAPTURAS_VIRALES: list[dict] = []
 
 
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 class HealthHandler(BaseHTTPRequestHandler):
-    def _send_json(self, code: int, payload: dict | list) -> None:
-        self.send_response(code)
-        self.send_header("Content-type", "application/json; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    def handle(self):
+        try:
+            super().handle()
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
+
+    def _send_json(self, code: int, payload: dict | list) -> bool:
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        except _CLIENT_DISCONNECT_ERRORS:
+            return False
 
     def do_GET(self):
         if self.path.startswith("/webapp/assets/"):
@@ -1393,21 +1408,17 @@ class HealthHandler(BaseHTTPRequestHandler):
 
                 ejecutado = verificar_y_ejecutar_catchup(forzar=es_forzar)
                 conteo_despues = obtener_conteo_publicaciones_hoy()
-                self.send_response(200)
-                self.send_header("Content-type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({
+                self._send_json(200, {
                     "status": "ok",
                     "catchup_ejecutado": ejecutado,
                     "veces_publicado": conteo_despues,
                     "max_permitido": MAX_PUBLICACIONES_POR_DIA
-                }, ensure_ascii=False).encode("utf-8"))
+                })
+                return
+            except _CLIENT_DISCONNECT_ERRORS:
                 return
             except Exception as e_ch:
-                self.send_response(500)
-                self.send_header("Content-type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": str(e_ch)}).encode())
+                self._send_json(500, {"status": "error", "message": str(e_ch)})
                 return
 
         if self.path.startswith("/estado_cola"):
@@ -1442,16 +1453,12 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "veces_publicado": conteo_pub,
                     "max_publicaciones_dia": MAX_PUBLICACIONES_POR_DIA
                 }
-                self.send_response(200)
-                self.send_header("Content-type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps(payload_resp, ensure_ascii=False).encode("utf-8"))
+                self._send_json(200, payload_resp)
+                return
+            except _CLIENT_DISCONNECT_ERRORS:
                 return
             except Exception as e_ec:
-                self.send_response(500)
-                self.send_header("Content-type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "error", "message": str(e_ec)}).encode())
+                self._send_json(500, {"status": "error", "message": str(e_ec)})
                 return
         if self.path.startswith("/api/reproduccion_actual"):
             try:
@@ -1886,10 +1893,24 @@ def limpiar_cola_y_temporales_render(conservar_meta: bool = False) -> None:
     print("🧹 Cola de reproducción y audios temporales limpiados en Render.")
 
 
+class _SafeThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        exc_type, exc_val, _ = sys.exc_info()
+        err = exc_val
+        while err is not None:
+            if isinstance(err, _CLIENT_DISCONNECT_ERRORS):
+                return
+            err = err.__cause__ or err.__context__
+        super().handle_error(request, client_address)
+
+
 def iniciar_servidor_health():
     port = int(os.environ.get("PORT", 8000))
     try:
-        server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+        server = _SafeThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
         _HTTP_READY_EVENT.set()
         print(f"🌐 Servidor HTTP Health Check activo en 0.0.0.0:{port}", flush=True)
         server.serve_forever()
@@ -3786,6 +3807,7 @@ def escuchar_comandos() -> None:
 
     print("🤖 Bot de comandos iniciado. Escuchando /puntos, /ranking, /reglas, /ayuda, /meditacion, /buscar, /resumen, /acta, /tarea...")
 
+    _errores_red_consecutivos = 0
     while True:
         try:
             url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates?offset={offset}&timeout=20&allowed_updates={_ALLOWED_UPDATES_PARAM}"
@@ -3793,6 +3815,7 @@ def escuchar_comandos() -> None:
             with urllib.request.urlopen(req, timeout=30) as r:
                 res = json.loads(r.read().decode())
 
+            _errores_red_consecutivos = 0
             if not res.get("ok"):
                 time.sleep(3)
                 continue
@@ -4977,9 +5000,11 @@ def escuchar_comandos() -> None:
                     enviar_mensaje(chat_id, resp, reply_to_message_id=msg_id)
 
         except Exception as e:
-            print("Error en bucle de comandos:", e)
-            import sys; sys.stdout.flush()
-            time.sleep(3)
+            _errores_red_consecutivos += 1
+            espera_err = min(30, 3 * (2 ** min(_errores_red_consecutivos - 1, 3)))
+            if _errores_red_consecutivos <= 3 or _errores_red_consecutivos % 5 == 0:
+                print(f"Error en bucle de comandos (intento #{_errores_red_consecutivos}, reintento en {espera_err}s): {e}", flush=True)
+            time.sleep(espera_err)
 
 
 if __name__ == "__main__":
