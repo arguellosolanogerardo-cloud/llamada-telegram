@@ -911,5 +911,21 @@
     "fecha": "06/05/20",
     "maestro": "Alaniso",
     "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1072": {
+    "numero": 1072,
+    "tipo": "MEDITACION",
+    "titulo": "Estamos en el ultimo llamado, estamos en el umbral del cambio",
+    "fecha": "05/29/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "1072": {
+    "numero": 1072,
+    "tipo": "MEDITACION",
+    "titulo": "Estamos en el ultimo llamado, estamos en el umbral del cambio",
+    "fecha": "05/29/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
   }
 }
