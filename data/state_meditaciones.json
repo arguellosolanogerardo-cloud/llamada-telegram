@@ -1,7 +1,10 @@
 {
-  "indice": 37,
-  "fecha_actualizacion": "2026-12-14",
+  "fecha_actualizacion": "2026-12-20",
+  "indice": 43,
   "tipo_programado": "MEDITACION",
-  "numero_programado": 1078,
-  "timestamp": "2026-12-14T06:12:12.615804-05:00"
+  "numero_programado": 1072,
+  "ultimo_reproducido": 1073,
+  "ultimo_tipo": "MEDITACION",
+  "override": false,
+  "descripcion": "Completado MEDITACION #1073 el 2026-12-20. Siguiente programado: MEDITACION #1072 (índice 43)"
 }
