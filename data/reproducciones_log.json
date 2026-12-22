@@ -377,5 +377,13 @@
     "titulo": "Ya Estamos trabajando unidos",
     "indice": 42,
     "fecha_iso": "2026-12-20"
+  },
+  {
+    "fecha": "2026-12-21 22:29:48",
+    "tipo": "MEDITACION",
+    "numero": 1072,
+    "titulo": "Estamos en el ultimo llamado, estamos en el umbral del cambio",
+    "indice": 43,
+    "fecha_iso": "2026-12-21"
   }
 ]
