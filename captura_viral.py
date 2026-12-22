@@ -15,19 +15,26 @@ import hmac
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import wave
 from collections import deque
 from typing import Optional
 
-from PIL import Image, ImageDraw, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # Permite usar funciones de transcripción/audio en entornos mínimos sin Pillow
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageFont = None  # type: ignore[assignment]
 
 
 def obtener_ffmpeg_bin() -> Optional[str]:
@@ -74,6 +81,88 @@ def calcular_ventana_retroactiva(
     ventana = max(5.0, min(300.0, float(ventana_seg)))
     inicio = max(0.0, fin - ventana)
     return round(inicio, 2), round(fin, 2)
+
+
+def calcular_ventana_menos2_mas1(
+    t_ref: float,
+    pre_seg: float = 120.0,
+    post_seg: float = 60.0,
+    duracion_total: Optional[float] = None,
+) -> tuple[float, float]:
+    """Calcula el intervalo [t_inicio, t_fin] con ventana [-pre_seg, +post_seg] (-2 min / +1 min)."""
+    ref = max(0.0, float(t_ref))
+    pre = max(0.0, min(300.0, float(pre_seg)))
+    post = max(0.0, min(180.0, float(post_seg)))
+    if duracion_total is not None and float(duracion_total) > 0:
+        dur = float(duracion_total)
+        ref = min(ref, dur)
+        fin = min(dur, ref + post)
+    else:
+        fin = ref + post
+    inicio = max(0.0, ref - pre)
+    if fin - inicio < 1.0:
+        fin = inicio + 1.0
+        if duracion_total is not None and float(duracion_total) > 1.0 and fin > float(duracion_total):
+            fin = float(duracion_total)
+            inicio = max(0.0, fin - 1.0)
+    return round(inicio, 2), round(fin, 2)
+
+
+def generar_nombre_archivo_mp3(titulo: str, t_inicio: float = 0.0) -> str:
+    """Genera un nombre de archivo .mp3 limpio y legible para Telegram."""
+    texto = unicodedata.normalize("NFKD", str(titulo or "Momento_Especial"))
+    ascii_limpio = "".join(c for c in texto if not unicodedata.combining(c))
+    base = re.sub(r"[^A-Za-z0-9]+", "_", ascii_limpio).strip("_")[:52] or "Momento_Especial"
+    marca = formatear_mm_ss(t_inicio).replace(":", "-")
+    return f"{base}_{marca}.mp3"
+
+
+def recortar_audio_mp3(
+    ruta_audio: str,
+    t_inicio: float,
+    t_fin: float,
+    ruta_salida: str,
+) -> Optional[str]:
+    """Recorta el tramo [t_inicio, t_fin] a un archivo .MP3 limpio (128 kbps, 44.1 kHz, estéreo)."""
+    if not ruta_audio or not os.path.exists(ruta_audio):
+        return None
+    fbin = obtener_ffmpeg_bin()
+    if not fbin:
+        return None
+
+    duracion = max(1.0, float(t_fin) - float(t_inicio))
+    os.makedirs(os.path.dirname(os.path.abspath(ruta_salida)), exist_ok=True)
+
+    intentos_cmd = [
+        [
+            fbin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, float(t_inicio)):.3f}",
+            "-t", f"{duracion:.2f}",
+            "-i", ruta_audio,
+            "-vn", "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+            "-f", "mp3",
+            ruta_salida,
+        ],
+    ]
+    if os.path.splitext(ruta_audio)[1].lower() == ".mp3":
+        intentos_cmd.append([
+            fbin, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, float(t_inicio)):.3f}",
+            "-t", f"{duracion:.2f}",
+            "-i", ruta_audio,
+            "-vn", "-c:a", "copy",
+            "-f", "mp3",
+            ruta_salida,
+        ])
+
+    for cmd in intentos_cmd:
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=90)
+            if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 1024:
+                return ruta_salida
+        except Exception as e_mp3:
+            print(f"[captura_viral] Nota recortando MP3: {e_mp3}")
+    return None
 
 
 def validar_init_data_telegram(
@@ -423,7 +512,7 @@ def generar_subtitulos_ass(segments: list[dict], ruta_ass: str) -> Optional[str]
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Karaoke,{fuente_ass},34,&H0000F2FF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,0,0,3,8,0,2,60,60,175,1",
+        f"Style: Karaoke,{fuente_ass},38,&H0000F2FF,&H00FFFFFF,&H00000000,&HB8000000,-1,0,0,0,100,100,0,0,3,9,0,2,56,56,174,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -512,8 +601,8 @@ def formatear_transcripcion_expandible(segments: list[dict], t_inicio: float) ->
 
 
 def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracion: float) -> list[dict]:
-    """Transcribe un tramo de audio usando Gemini 2.5 Flash (fallback cuando no hay faster-whisper local)."""
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    """Transcribe un tramo de audio usando Gemini Flash (fallback cuando no hay faster-whisper local)."""
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
     if not api_key:
         return []
 
@@ -562,12 +651,13 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
             if m and m not in modelos_candidatos:
                 modelos_candidatos.append(m)
 
-        # Descubrimiento dinámico de modelos flash disponibles si los hardcoded devolvieran 404
+        # Descubrimiento dinámico de modelos flash disponibles si los hardcoded fallaran
         def _descubrir_modelos_gemini() -> list[str]:
             encontrados: list[str] = []
             try:
                 url_ls = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-                with urllib.request.urlopen(urllib.request.Request(url_ls, method="GET"), timeout=15) as r_ls:
+                req_ls = urllib.request.Request(url_ls, headers={"User-Agent": "TobySalaBot/1.0"}, method="GET")
+                with urllib.request.urlopen(req_ls, timeout=15) as r_ls:
                     data_ls = json.loads(r_ls.read().decode("utf-8"))
                 for item in data_ls.get("models") or []:
                     if not isinstance(item, dict):
@@ -576,7 +666,8 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
                     if "generateContent" not in methods:
                         continue
                     nombre = str(item.get("name") or "").replace("models/", "").strip()
-                    if nombre and "flash" in nombre.lower() and "tts" not in nombre.lower() and "image" not in nombre.lower():
+                    low = nombre.lower()
+                    if nombre and ("flash" in low or "pro" in low) and not any(x in low for x in ("tts", "image", "embedding", "vision", "aqa")):
                         if nombre not in encontrados:
                             encontrados.append(nombre)
             except Exception as e_ls:
@@ -594,7 +685,7 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=90) as resp:
@@ -645,7 +736,7 @@ def _transcribir_con_gemini(fbin: str, ruta_audio: str, t_inicio: float, duracio
             except Exception as e_m:
                 last_err = e_m
                 print(f"[captura_viral] Gemini ({modelo}) falló: {e_m}")
-                if "404" in str(e_m) and not descubiertos_agregados:
+                if not descubiertos_agregados:
                     descubiertos_agregados = True
                     for m_dyn in _descubrir_modelos_gemini():
                         if m_dyn not in modelos_candidatos:
@@ -760,6 +851,28 @@ def _cargar_wav_float32_mono(ruta_wav: str):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def _extraer_pcm_float32_mono(fbin: str, ruta_audio: str, t_inicio: float, duracion: float):
+    """Extrae audio PCM s16le 16kHz mono directo desde FFmpeg a numpy float32 [-1, 1],
+    sin depender de PyAV (av.open) ni de cabeceras WAV extendidas."""
+    import numpy as np
+
+    cmd_pcm = [
+        fbin, "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{max(0.0, float(t_inicio)):.3f}",
+        "-t", f"{duracion:.2f}",
+        "-i", ruta_audio,
+        "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-acodec", "pcm_s16le",
+        "pipe:1",
+    ]
+    res_pcm = subprocess.run(cmd_pcm, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    raw = res_pcm.stdout or b""
+    if res_pcm.returncode == 0 and len(raw) >= 1600:
+        if len(raw) % 2:
+            raw = raw[:-1]
+        return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    return None
+
+
 def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio: float, duracion: float) -> list[dict]:
     """Transcribe localmente en Python usando faster-whisper (funciona en Linux/GitHub Actions y Windows)."""
     global _WHISPER_MODEL_CACHE
@@ -772,29 +885,33 @@ def _transcribir_con_faster_whisper_directo(fbin: str, ruta_audio: str, t_inicio
 
     tmp_wav = None
     try:
-        fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_fw_")
-        os.close(fd)
-        cmd_ext = [
-            fbin, "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", str(max(0.0, float(t_inicio))),
-            "-t", f"{duracion:.2f}",
-            "-i", ruta_audio,
-            "-vn", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16",
-            tmp_wav,
-        ]
-        res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
-        if res_ext.returncode != 0 or not os.path.exists(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
-            return []
-
-        # Cargar WAV a numpy float32 directamente para evitar incompatibilidad de PyAV>=19
-        # con faster-whisper (av.open(..., metadata_errors="ignore")).
+        audio_input = None
         try:
-            audio_input = _cargar_wav_float32_mono(tmp_wav)
-            if audio_input is None or len(audio_input) < 800:
+            audio_input = _extraer_pcm_float32_mono(fbin, ruta_audio, t_inicio, duracion)
+        except Exception as e_pcm:
+            print(f"[captura_viral] Nota extrayendo PCM directo ({e_pcm}); usando WAV bitexact...")
+
+        if audio_input is None:
+            fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_fw_")
+            os.close(fd)
+            cmd_ext = [
+                fbin, "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{max(0.0, float(t_inicio)):.3f}",
+                "-t", f"{duracion:.2f}",
+                "-i", ruta_audio,
+                "-vn", "-bitexact", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+                tmp_wav,
+            ]
+            res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+            if res_ext.returncode != 0 or not os.path.exists(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
                 return []
-        except Exception as e_np:
-            print(f"[captura_viral] Nota leyendo WAV con numpy ({e_np}); usando ruta directa...")
-            audio_input = tmp_wav
+            try:
+                audio_input = _cargar_wav_float32_mono(tmp_wav)
+                if audio_input is None or len(audio_input) < 800:
+                    return []
+            except Exception as e_np:
+                print(f"[captura_viral] Nota leyendo WAV con numpy ({e_np}); usando ruta directa...")
+                audio_input = tmp_wav
 
         if _WHISPER_MODEL_CACHE is None:
             model_pref = (os.environ.get("WHISPER_MODEL") or "base").strip() or "base"
@@ -904,7 +1021,9 @@ def transcribir_tramo_audio(
     t_fin: float,
 ) -> list[dict]:
     """Extrae el tramo [t_inicio, t_fin] y lo transcribe con cadena robusta:
-    1) Script externo Windows (si existe) -> 2) faster-whisper local Python -> 3) Gemini multi-modelo.
+    1) faster-whisper directo en Python (con word_timestamps exactos para karaoke)
+    2) Intérprete Python externo con faster-whisper (ej. .venv-whisper en Windows)
+    3) Gemini multi-modelo en la nube.
     """
     if not ruta_audio or not os.path.exists(ruta_audio):
         return []
@@ -913,34 +1032,67 @@ def transcribir_tramo_audio(
         return []
 
     duracion = max(1.0, float(t_fin) - float(t_inicio))
+
+    # Nivel 1: faster-whisper directo en el proceso actual (ideal en Ubuntu/GitHub Actions: incluye word_timestamps)
+    segs_fw = _transcribir_con_faster_whisper_directo(fbin, ruta_audio, t_inicio, duracion)
+    if segs_fw:
+        return segs_fw
+
+    # Nivel 2: entorno virtual externo de Whisper en Windows (si existe)
+    py_whisper = os.environ.get(
+        "WHISPER_PYTHON_BIN",
+        r"C:\RADIO3LAVOZDELAMOR999FM\.venv-whisper\Scripts\python.exe",
+    )
     script_whisper = os.environ.get(
         "WHISPER_SCRIPT_PATH",
         r"C:\RADIO3LAVOZDELAMOR999FM\scripts\transcribe_clip.py",
     )
-    if os.path.exists(script_whisper):
-        py_whisper = os.environ.get(
-            "WHISPER_PYTHON_BIN",
-            r"C:\RADIO3LAVOZDELAMOR999FM\.venv-whisper\Scripts\python.exe",
-        )
-        if not os.path.exists(py_whisper):
-            py_whisper = sys.executable
+    if os.path.exists(py_whisper) and os.path.abspath(py_whisper) != os.path.abspath(sys.executable):
+        try:
+            inline_code = (
+                "import json, sys, captura_viral as cv; "
+                "segs = cv._transcribir_con_faster_whisper_directo(sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])); "
+                "print(json.dumps(segs, ensure_ascii=False))"
+            )
+            res_sub = subprocess.run(
+                [py_whisper, "-c", inline_code, fbin, ruta_audio, str(float(t_inicio)), str(float(duracion))],
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+            if res_sub.returncode == 0:
+                for line in reversed((res_sub.stdout or "").splitlines()):
+                    s = line.strip()
+                    if s.startswith("["):
+                        data = json.loads(s)
+                        if isinstance(data, list) and data:
+                            return data
+                        break
+        except Exception as e_sub:
+            print(f"[captura_viral] Nota ejecutando faster-whisper vía venv externo: {e_sub}")
 
+    if os.path.exists(script_whisper):
+        py_bin_use = py_whisper if os.path.exists(py_whisper) else sys.executable
         tmp_wav = None
         try:
             fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="tr_clip_")
             os.close(fd)
             cmd_ext = [
                 fbin, "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", str(max(0.0, float(t_inicio))),
+                "-ss", f"{max(0.0, float(t_inicio)):.3f}",
                 "-t", f"{duracion:.2f}",
                 "-i", ruta_audio,
-                "-vn", "-ac", "1", "-ar", "16000",
+                "-vn", "-bitexact", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
                 tmp_wav,
             ]
             res_ext = subprocess.run(cmd_ext, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
             if res_ext.returncode == 0 and os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) >= 1024:
                 res_tr = subprocess.run(
-                    [py_whisper, script_whisper, tmp_wav],
+                    [py_bin_use, script_whisper, tmp_wav],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -957,18 +1109,13 @@ def transcribir_tramo_audio(
                                 return data
                             break
         except Exception as e_wh:
-            print(f"[captura_viral] Nota transcribiendo con faster-whisper: {e_wh}")
+            print(f"[captura_viral] Nota transcribiendo con script externo faster-whisper: {e_wh}")
         finally:
             if tmp_wav and os.path.exists(tmp_wav):
                 try:
                     os.remove(tmp_wav)
                 except Exception:
                     pass
-
-    # Nivel 2: faster-whisper directo en Python (sin depender de API ni rutas Windows)
-    segs_fw = _transcribir_con_faster_whisper_directo(fbin, ruta_audio, t_inicio, duracion)
-    if segs_fw:
-        return segs_fw
 
     # Nivel 3: Respaldo en la nube vía Gemini multi-modelo
     return _transcribir_con_gemini(fbin, ruta_audio, t_inicio, duracion)

@@ -385,7 +385,17 @@ async def limpiar_mensajes_temporales(client, entidad, ids_a_borrar: set) -> Non
         print("Ventanas y avisos temporales eliminados con Bot API.")
 
 
-def _enviar_media_con_bot(endpoint: str, field_name: str, ruta_archivo: str, mime_type: str, caption: str = "", reply_markup: dict = None, timeout_sec: int = 45) -> int | None:
+def _enviar_media_con_bot(
+    endpoint: str,
+    field_name: str,
+    ruta_archivo: str,
+    mime_type: str,
+    caption: str = "",
+    reply_markup: dict = None,
+    timeout_sec: int = 45,
+    extra_fields: dict = None,
+    custom_filename: str = None,
+) -> int | None:
     if not BOT_TOKEN or not ruta_archivo or not os.path.exists(ruta_archivo):
         return None
     boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
@@ -395,20 +405,28 @@ def _enviar_media_con_bot(endpoint: str, field_name: str, ruta_archivo: str, mim
             file_bytes = f.read()
 
         body = bytearray()
-        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{CHAT_ID}\r\n".encode())
+        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{CHAT_ID}\r\n".encode("utf-8"))
         if caption:
-            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode())
+            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode("utf-8"))
         if reply_markup:
-            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"reply_markup\"\r\n\r\n{json.dumps(reply_markup)}\r\n".encode())
-        filename = os.path.basename(ruta_archivo)
-        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n".encode())
+            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"reply_markup\"\r\n\r\n{json.dumps(reply_markup, ensure_ascii=False)}\r\n".encode("utf-8"))
+        if isinstance(extra_fields, dict):
+            for k_ex, v_ex in extra_fields.items():
+                if v_ex is None or v_ex == "":
+                    continue
+                body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k_ex}\"\r\n\r\n{v_ex}\r\n".encode("utf-8"))
+        filename = (custom_filename or os.path.basename(ruta_archivo)).replace("\"", "_")
+        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n".encode("utf-8"))
         body.extend(file_bytes)
-        body.extend(f"\r\n--{boundary}--\r\n".encode())
+        body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
         req = urllib.request.Request(
             url,
             data=bytes(body),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "TobySalaBot/1.0",
+            },
         )
         with urllib.request.urlopen(req, timeout=timeout_sec) as r:
             raw_resp = r.read().decode("utf-8", errors="replace")
@@ -427,8 +445,76 @@ def enviar_foto_con_bot(ruta_foto: str, caption: str = "", reply_markup: dict = 
     return _enviar_media_con_bot("sendPhoto", "photo", ruta_foto, "image/jpeg", caption=caption, reply_markup=reply_markup, timeout_sec=30)
 
 
-def enviar_video_con_bot(ruta_video: str, caption: str = "", reply_markup: dict = None) -> int | None:
-    return _enviar_media_con_bot("sendVideo", "video", ruta_video, "video/mp4", caption=caption, reply_markup=reply_markup, timeout_sec=90)
+def enviar_video_con_bot(
+    ruta_video: str,
+    caption: str = "",
+    reply_markup: dict = None,
+    duration: int = 0,
+    width: int = 1280,
+    height: int = 720,
+    supports_streaming: bool = True,
+    reply_to_message_id: int = None,
+) -> int | None:
+    extra = {
+        "supports_streaming": "true" if supports_streaming else None,
+        "width": str(int(width)) if width > 0 else None,
+        "height": str(int(height)) if height > 0 else None,
+        "duration": str(int(duration)) if duration > 0 else None,
+        "reply_to_message_id": str(int(reply_to_message_id)) if reply_to_message_id else None,
+    }
+    return _enviar_media_con_bot(
+        "sendVideo",
+        "video",
+        ruta_video,
+        "video/mp4",
+        caption=caption,
+        reply_markup=reply_markup,
+        timeout_sec=90,
+        extra_fields=extra,
+    )
+
+
+def enviar_audio_con_bot(
+    ruta_audio: str,
+    caption: str = "",
+    title: str = "",
+    performer: str = "",
+    duration: int = 0,
+    reply_to_message_id: int = None,
+    custom_filename: str = None,
+    reply_markup: dict = None,
+) -> int | None:
+    extra = {
+        "title": str(title)[:120] if title else None,
+        "performer": str(performer)[:120] if performer else None,
+        "duration": str(int(duration)) if duration > 0 else None,
+        "reply_to_message_id": str(int(reply_to_message_id)) if reply_to_message_id else None,
+    }
+    res_id = _enviar_media_con_bot(
+        "sendAudio",
+        "audio",
+        ruta_audio,
+        "audio/mpeg",
+        caption=caption,
+        reply_markup=reply_markup,
+        timeout_sec=60,
+        extra_fields=extra,
+        custom_filename=custom_filename,
+    )
+    if res_id is None and reply_to_message_id:
+        extra.pop("reply_to_message_id", None)
+        res_id = _enviar_media_con_bot(
+            "sendAudio",
+            "audio",
+            ruta_audio,
+            "audio/mpeg",
+            caption=caption,
+            reply_markup=reply_markup,
+            timeout_sec=60,
+            extra_fields=extra,
+            custom_filename=custom_filename,
+        )
+    return res_id
 
 
 def generar_sonido_campana_gong(ruta_salida: str = os.path.join(CARPETA_MEDITACIONES, "campana.wav"), duracion: float = 3.5) -> str:
@@ -2825,11 +2911,14 @@ async def main() -> None:
         try:
             from captura_viral import (
                 RingBufferAudioVivo,
+                calcular_ventana_menos2_mas1,
                 calcular_ventana_retroactiva,
                 formatear_mm_ss,
                 formatear_transcripcion_expandible,
                 generar_captura_momento,
+                generar_nombre_archivo_mp3,
                 generar_subtitulos_ass,
+                recortar_audio_mp3,
                 recortar_clip_retroactivo,
                 transcribir_tramo_audio,
             )
@@ -2850,11 +2939,14 @@ async def main() -> None:
                 return
 
             ventana_j = float(job.get("ventana_seg", 120.0) or 120.0)
+            pre_seg_job = job.get("pre_seg")
+            post_seg_job = job.get("post_seg")
             ts_id = int(time.time() * 1000)
             carp_tmp = os.path.join(CARPETA_MEDITACIONES, "capturas_virales")
             os.makedirs(carp_tmp, exist_ok=True)
             ruta_jpg = os.path.join(carp_tmp, f"captura_{ts_id}.jpg")
             ruta_mp4 = os.path.join(carp_tmp, f"clip_{ts_id}.mp4")
+            ruta_mp3 = os.path.join(carp_tmp, f"audio_{ts_id}.mp3")
             ruta_ass_tmp = os.path.join(carp_tmp, f"sub_{ts_id}.ass")
             ruta_wav_tmp = None
 
@@ -2868,6 +2960,7 @@ async def main() -> None:
                 if modo_j == "reproduccion" and ruta_activa_audio and os.path.exists(ruta_activa_audio):
                     t_ini_job = job.get("t_inicio")
                     t_fin_job = job.get("t_fin")
+                    t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
                     if t_ini_job is not None and t_fin_job is not None and float(t_fin_job) > float(t_ini_job):
                         t_ini = max(0.0, float(t_ini_job))
                         t_fin = float(t_fin_job)
@@ -2876,10 +2969,12 @@ async def main() -> None:
                         if t_fin - t_ini > 300.0:
                             t_ini = t_fin - 300.0
                         if t_fin - t_ini < 1.0:
-                            t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
                             t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
+                    elif pre_seg_job is not None or post_seg_job is not None:
+                        pre_s = float(pre_seg_job if pre_seg_job is not None else 120.0)
+                        post_s = float(post_seg_job if post_seg_job is not None else 60.0)
+                        t_ini, t_fin = calcular_ventana_menos2_mas1(t_ref, pre_s, post_s, dur_pista_actual)
                     else:
-                        t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
                         t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
                     ruta_src_audio = ruta_activa_audio
                     if ruta_caratula_base and os.path.exists(ruta_caratula_base):
@@ -2889,18 +2984,29 @@ async def main() -> None:
                     else:
                         ruta_src_video = None
                 elif modo_j == "vivo" and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:
+                    espera_post = min(60.0, max(0.0, float(post_seg_job or 0.0)))
+                    if espera_post > 0.0:
+                        t_limite = time.time() + espera_post
+                        while time.time() < t_limite and not reproduciendo_meditacion:
+                            time.sleep(min(1.0, max(0.1, t_limite - time.time())))
+                    seg_exportar = (
+                        min(180.0, float(pre_seg_job or 120.0) + espera_post)
+                        if (pre_seg_job is not None or post_seg_job is not None)
+                        else ventana_j
+                    )
                     ruta_wav_tmp = os.path.join(carp_tmp, f"vivo_{ts_id}.wav")
-                    dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=ventana_j)
+                    dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=seg_exportar)
                     if dur_exp <= 1.0:
                         return
                     t_ini, t_fin = 0.0, dur_exp
-                    titulo_j = "Momento en Vivo (Micrófono de Sala)"
+                    titulo_j = titulo_custom or "Momento en Vivo (Micrófono de Sala)"
                     maestro_j = "Participación en Directo"
                     ruta_src_audio = ruta_wav_tmp
                     ruta_src_video = None
                 else:
                     return
 
+                dur_clip_int = max(1, int(round(t_fin - t_ini)))
                 img_gen = None
                 if not (ruta_src_video and os.path.exists(ruta_src_video)):
                     img_gen = generar_captura_momento(
@@ -2913,12 +3019,15 @@ async def main() -> None:
                         ruta_video=ruta_src_video,
                         modo=modo_j,
                     )
+
+                mp3_gen = recortar_audio_mp3(ruta_src_audio, t_ini, t_fin, ruta_mp3)
                 segmentos_tr = transcribir_tramo_audio(ruta_src_audio, t_ini, t_fin)
                 ass_gen = generar_subtitulos_ass(segmentos_tr, ruta_ass_tmp) if segmentos_tr else None
                 texto_expandible = formatear_transcripcion_expandible(segmentos_tr, t_ini) if segmentos_tr else ""
                 print(
                     f"🎬 Generando clip viral: tramo={t_ini:.1f}s→{t_fin:.1f}s "
                     f"video={os.path.basename(ruta_src_video) if ruta_src_video else 'fallback'} "
+                    f"mp3={'sí' if mp3_gen else 'no'} "
                     f"segmentos_tr={len(segmentos_tr)} ass={'sí' if ass_gen else 'no'}"
                 )
                 clip_gen = recortar_clip_retroactivo(
@@ -2937,7 +3046,7 @@ async def main() -> None:
                 caption = (
                     f"✨ Mensaje Especial Detectado\n"
                     f"🎵 {titulo_j}\n"
-                    f"⏱️ Tramo: {rango_str}\n"
+                    f"⏱️ Tramo: {rango_str} ({formatear_mm_ss(dur_clip_int)})\n"
                     f"📸 Capturado por: {uname_j}"
                 )
                 texto_share = urllib.parse.quote(f"✨ Momento viral: {titulo_j} ({rango_str})")
@@ -2953,28 +3062,67 @@ async def main() -> None:
                 solo_descarga = bool(job.get("solo_descarga"))
                 if not solo_descarga:
                     vid_msg_id = None
+                    aud_msg_id = None
                     if clip_gen:
-                        vid_msg_id = enviar_video_con_bot(clip_gen, caption=caption, reply_markup=markup_share)
+                        vid_msg_id = enviar_video_con_bot(
+                            clip_gen,
+                            caption=caption,
+                            reply_markup=markup_share,
+                            duration=dur_clip_int,
+                            width=1280,
+                            height=720,
+                            supports_streaming=True,
+                        )
+                    elif img_gen:
+                        vid_msg_id = enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share)
+
+                    if mp3_gen and os.path.exists(mp3_gen):
+                        nombre_mp3 = generar_nombre_archivo_mp3(titulo_j, t_ini)
+                        caption_mp3 = caption if not vid_msg_id else f"🎧 Audio MP3 · {titulo_j} ({rango_str})"
+                        aud_msg_id = enviar_audio_con_bot(
+                            mp3_gen,
+                            caption=caption_mp3,
+                            title=f"{titulo_j} ({rango_str})",
+                            performer=maestro_j or "La Verdad Os Hará Libres",
+                            duration=dur_clip_int,
+                            reply_to_message_id=vid_msg_id,
+                            custom_filename=nombre_mp3,
+                            reply_markup=markup_share if not vid_msg_id else None,
+                        )
+
+                    if not texto_expandible:
+                        texto_expandible = (
+                            "📝 <b>Texto del clip</b> (toca para expandir):\n"
+                            "<blockquote expandable>(Tramo instrumental o en silencio — no se detectó voz hablada en este fragmento)</blockquote>"
+                        )
+
+                    reply_target_id = aud_msg_id or vid_msg_id
                     if texto_expandible:
                         enviado_tr = False
-                        try:
-                            url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-                            payload_obj = {
-                                "chat_id": CHAT_ID,
-                                "text": texto_expandible,
-                                "parse_mode": "HTML",
-                                "disable_web_page_preview": True,
-                            }
-                            if vid_msg_id:
-                                payload_obj["reply_to_message_id"] = vid_msg_id
-                            payload_tr = json.dumps(payload_obj).encode("utf-8")
-                            urllib.request.urlopen(
-                                urllib.request.Request(url_msg_tr, data=payload_tr, headers={"Content-Type": "application/json"}),
-                                timeout=15,
-                            ).close()
-                            enviado_tr = True
-                        except Exception as e_tr_msg:
-                            print("Nota enviando transcripción expandible HTML:", e_tr_msg)
+                        for target_rep in ([reply_target_id, None] if reply_target_id else [None]):
+                            try:
+                                url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+                                payload_obj = {
+                                    "chat_id": CHAT_ID,
+                                    "text": texto_expandible,
+                                    "parse_mode": "HTML",
+                                    "disable_web_page_preview": True,
+                                }
+                                if target_rep:
+                                    payload_obj["reply_to_message_id"] = target_rep
+                                payload_tr = json.dumps(payload_obj).encode("utf-8")
+                                urllib.request.urlopen(
+                                    urllib.request.Request(
+                                        url_msg_tr,
+                                        data=payload_tr,
+                                        headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
+                                    ),
+                                    timeout=15,
+                                ).close()
+                                enviado_tr = True
+                                break
+                            except Exception as e_tr_msg:
+                                print("Nota enviando transcripción expandible HTML:", e_tr_msg)
                         if not enviado_tr:
                             try:
                                 import html as _html_tr
@@ -2987,11 +3135,13 @@ async def main() -> None:
                                     "text": texto_plano,
                                     "disable_web_page_preview": True,
                                 }
-                                if vid_msg_id:
-                                    payload_plain_obj["reply_to_message_id"] = vid_msg_id
                                 payload_tr_plain = json.dumps(payload_plain_obj).encode("utf-8")
                                 urllib.request.urlopen(
-                                    urllib.request.Request(url_msg_tr, data=payload_tr_plain, headers={"Content-Type": "application/json"}),
+                                    urllib.request.Request(
+                                        url_msg_tr,
+                                        data=payload_tr_plain,
+                                        headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
+                                    ),
                                     timeout=15,
                                 ).close()
                             except Exception as e_tr_plain:
@@ -3005,7 +3155,7 @@ async def main() -> None:
                             req_up = urllib.request.Request(
                                 f"{URL_RENDER_VIRAL}/api/subir_clip_listo?job_id={jid}",
                                 data=clip_bytes,
-                                headers={"Content-Type": "video/mp4"},
+                                headers={"Content-Type": "video/mp4", "User-Agent": "TobySalaSync/1.0"},
                                 method="POST",
                             )
                             urllib.request.urlopen(req_up, timeout=30).close()
@@ -3014,7 +3164,7 @@ async def main() -> None:
             except Exception as e_proc_cap:
                 print("Nota procesando captura viral:", e_proc_cap)
             finally:
-                for tmp_f in (ruta_wav_tmp, ruta_jpg, ruta_mp4, ruta_ass_tmp):
+                for tmp_f in (ruta_wav_tmp, ruta_jpg, ruta_mp4, ruta_mp3, ruta_ass_tmp):
                     if tmp_f and os.path.exists(tmp_f):
                         try:
                             os.remove(tmp_f)
@@ -3024,8 +3174,11 @@ async def main() -> None:
         async def background_viral_sync():
             ultimo_audio_subido = ""
             ultimo_vivo_upload_ts = 0.0
+            backoff_429_until = 0.0
             while True:
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(3.0)
+                if time.time() < backoff_429_until:
+                    continue
                 try:
                     pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
                     info_obj = (pista_obj or {}).get("info") or {}
@@ -3041,7 +3194,7 @@ async def main() -> None:
                                     req_ap = urllib.request.Request(
                                         f"{URL_RENDER_VIRAL}/api/subir_audio_preview",
                                         data=aud_bytes,
-                                        headers={"Content-Type": "audio/mpeg"},
+                                        headers={"Content-Type": "audio/mpeg", "User-Agent": "TobySalaSync/1.0"},
                                         method="POST",
                                     )
                                     urllib.request.urlopen(req_ap, timeout=45).close()
@@ -3050,7 +3203,7 @@ async def main() -> None:
                         asyncio.create_task(asyncio.to_thread(_subir_preview_bg, ruta_subir_preview))
                     elif (not es_repro) and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 5.0:
                         ahora_ts = time.time()
-                        if (ahora_ts - ultimo_vivo_upload_ts) >= 12.0:
+                        if (ahora_ts - ultimo_vivo_upload_ts) >= 20.0:
                             ultimo_vivo_upload_ts = ahora_ts
                             def _subir_vivo_bg():
                                 tmp_w = os.path.join(CARPETA_MEDITACIONES, "capturas_virales", "prev_vivo.wav")
@@ -3069,7 +3222,7 @@ async def main() -> None:
                                         req_vp = urllib.request.Request(
                                             f"{URL_RENDER_VIRAL}/api/subir_audio_preview",
                                             data=v_bytes,
-                                            headers={"Content-Type": "audio/mpeg"},
+                                            headers={"Content-Type": "audio/mpeg", "User-Agent": "TobySalaSync/1.0"},
                                             method="POST",
                                         )
                                         urllib.request.urlopen(req_vp, timeout=25).close()
@@ -3087,27 +3240,42 @@ async def main() -> None:
                         "posicion_seg": round(posicion_actual(), 2) if es_repro else round(ring_buffer_vivo.duration_seconds() if ring_buffer_vivo else 0.0, 2),
                         "duracion_seg": round(dur_pista_actual, 2) if es_repro else 180.0,
                         "en_pausa": bool(eq_estado.get("t_pausa") is not None),
+                        "incluir_capturas_pendientes": True,
                     }
 
                     def _sync_y_poll():
+                        nonlocal backoff_429_until
                         if not payload_sync["activo"]:
                             return []
+                        hdrs = {"Content-Type": "application/json", "User-Agent": "TobySalaSync/1.0"}
                         try:
                             req_p = urllib.request.Request(
                                 f"{URL_RENDER_VIRAL}/api/reproduccion_actual",
                                 data=json.dumps(payload_sync).encode("utf-8"),
-                                headers={"Content-Type": "application/json"},
+                                headers=hdrs,
                                 method="POST",
                             )
-                            urllib.request.urlopen(req_p, timeout=8).close()
-                        except Exception:
-                            pass
+                            with urllib.request.urlopen(req_p, timeout=8) as resp_p:
+                                data_p = json.loads(resp_p.read().decode("utf-8"))
+                            if isinstance(data_p, dict) and "jobs" in data_p:
+                                return data_p.get("jobs") or []
+                        except Exception as e_sp:
+                            if "429" in str(e_sp):
+                                backoff_429_until = time.time() + 8.0
+                                print("Nota sync viral Render 429 (aplicando backoff breve):", e_sp)
+                                return []
 
                         try:
-                            req_g = urllib.request.Request(f"{URL_RENDER_VIRAL}/api/capturas_pendientes", method="GET")
+                            req_g = urllib.request.Request(
+                                f"{URL_RENDER_VIRAL}/api/capturas_pendientes",
+                                headers={"User-Agent": "TobySalaSync/1.0"},
+                                method="GET",
+                            )
                             with urllib.request.urlopen(req_g, timeout=8) as resp:
                                 return json.loads(resp.read().decode("utf-8")).get("jobs", [])
-                        except Exception:
+                        except Exception as e_gp:
+                            if "429" in str(e_gp):
+                                backoff_429_until = time.time() + 8.0
                             return []
 
                     jobs = await asyncio.to_thread(_sync_y_poll)

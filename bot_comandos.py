@@ -1658,6 +1658,8 @@ class HealthHandler(BaseHTTPRequestHandler):
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                incluir_jobs = bool(datos.get("incluir_capturas_pendientes", False))
+                pendientes = []
                 with _CAPTURAS_LOCK:
                     _ESTADO_REPRODUCCION_VIVO.update({
                         "activo": bool(datos.get("activo", False)),
@@ -1671,7 +1673,13 @@ class HealthHandler(BaseHTTPRequestHandler):
                         "en_pausa": bool(datos.get("en_pausa", False)),
                         "timestamp_sync": time.time(),
                     })
-                self._send_json(200, {"status": "ok"})
+                    if incluir_jobs and _COLA_CAPTURAS_VIRALES:
+                        pendientes = list(_COLA_CAPTURAS_VIRALES)
+                        _COLA_CAPTURAS_VIRALES.clear()
+                resp_obj = {"status": "ok"}
+                if incluir_jobs:
+                    resp_obj["jobs"] = pendientes
+                self._send_json(200, resp_obj)
             except Exception as e_rep:
                 self._send_json(400, {"status": "error", "error": str(e_rep)})
             return
@@ -1686,6 +1694,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                 ventana_seg = float(datos.get("ventana_seg", 120.0))
                 t_inicio_req = datos.get("t_inicio", None)
                 t_fin_req = datos.get("t_fin", None)
+                pre_seg_req = datos.get("pre_seg", None)
+                post_seg_req = datos.get("post_seg", None)
 
                 from captura_viral import validar_init_data_telegram
                 info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
@@ -1714,6 +1724,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "timestamp_t": timestamp_t,
                     "t_inicio": float(t_inicio_req) if t_inicio_req is not None else None,
                     "t_fin": float(t_fin_req) if t_fin_req is not None else None,
+                    "pre_seg": float(pre_seg_req) if pre_seg_req is not None else None,
+                    "post_seg": float(post_seg_req) if post_seg_req is not None else None,
                     "ventana_seg": max(5.0, min(300.0, ventana_seg)),
                     "modo": modo_req,
                     "created_at": time.time(),
@@ -4196,7 +4208,17 @@ def escuchar_comandos() -> None:
                         with _CAPTURAS_LOCK:
                             modo_actual = _ESTADO_REPRODUCCION_VIVO.get("modo", "reproduccion")
                             activo_actual = _ESTADO_REPRODUCCION_VIVO.get("activo", False)
-                            pos_actual = float(_ESTADO_REPRODUCCION_VIVO.get("posicion_seg", 0.0))
+                            pos_base = float(_ESTADO_REPRODUCCION_VIVO.get("posicion_seg", 0.0))
+                            dur_base = float(_ESTADO_REPRODUCCION_VIVO.get("duracion_seg", 0.0))
+                            en_pausa_base = bool(_ESTADO_REPRODUCCION_VIVO.get("en_pausa", False))
+                            ts_sync_base = float(_ESTADO_REPRODUCCION_VIVO.get("timestamp_sync", 0.0))
+
+                        pos_actual = pos_base
+                        if modo_actual == "reproduccion" and not en_pausa_base and ts_sync_base > 0:
+                            delta_sync = max(0.0, min(6.0, time.time() - ts_sync_base))
+                            pos_actual = pos_base + delta_sync
+                            if dur_base > 0:
+                                pos_actual = min(dur_base, pos_actual)
 
                         if modo_actual == "vivo" and not es_adm_cb:
                             fb_txt = "🔒 Solo administradores pueden capturar micrófonos en vivo."
@@ -4211,12 +4233,19 @@ def escuchar_comandos() -> None:
                                     "user_id": user_id_cb,
                                     "user_name": user_nom_cb,
                                     "es_admin": es_adm_cb,
-                                    "timestamp_t": pos_actual,
-                                    "ventana_seg": 120.0,
+                                    "timestamp_t": round(pos_actual, 2),
+                                    "pre_seg": 120.0,
+                                    "post_seg": 60.0,
+                                    "ventana_seg": 180.0,
                                     "modo": modo_actual,
                                     "created_at": time.time(),
                                 })
-                            fb_txt = "📸 Capturando últimos 2 minutos... se publicará en la sala en segundos."
+                                if len(_COLA_CAPTURAS_VIRALES) > 30:
+                                    del _COLA_CAPTURAS_VIRALES[:-30]
+                            if modo_actual == "vivo":
+                                fb_txt = "🔴 Capturando momento [-2/+1 min]... se enviará video karaoke, MP3 y texto al completar +1 min."
+                            else:
+                                fb_txt = "🔴 Recortando clip [-2/+1 min] con subtítulos karaoke, audio MP3 y transcripción..."
                             show_al = False
 
                         try:

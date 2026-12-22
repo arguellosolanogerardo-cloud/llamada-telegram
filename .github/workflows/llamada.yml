@@ -43,6 +43,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install telethon py-tgcalls pillow reportlab edge-tts requests faster-whisper "av<17"
+      - name: Pre-cargar modelo local faster-whisper para subtítulos karaoke
+        if: github.event_name != 'push'
+        run: |
+          python -c "
+          from faster_whisper import WhisperModel
+          WhisperModel('base', device='cpu', compute_type='int8')
+          print('✅ Modelo faster-whisper (base/int8) pre-descargado en caché local.')
+          " || echo "⚠️ Nota: pre-carga de faster-whisper diferida al tiempo de ejecución."
       - name: Preparar dependencias de audio y enlaces para PyTgCalls
         run: |
           if ! which ffmpeg >/dev/null 2>&1 || ! which ffprobe >/dev/null 2>&1; then
@@ -68,6 +76,7 @@ jobs:
           fi
           echo "FFmpeg instalado y enlazado: $(which ffmpeg) -> ./ffmpeg"
           ffmpeg -hide_banner -filters 2>/dev/null | grep -E " (ass|subtitles) " || echo "⚠️ Filtro ass/subtitles no listado en ffmpeg"
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -E " libmp3lame " || echo "⚠️ Encoder libmp3lame no listado en ffmpeg"
       - name: Ejecutar monitor y apertura de sala (con reintento ante fallos de arranque)
         run: |
           if [ "$MODO_DIAGNOSTICO" = "true" ]; then
