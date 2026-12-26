@@ -25,6 +25,8 @@ class TestRadarAntiDuplicados(unittest.TestCase):
             _VIDEOS_VISTOS_MEMORIA.clear()
             _VIDEOS_VISTOS_MEMORIA.add("INITIAL_1")
             _VIDEOS_VISTOS_MEMORIA.add("INITIAL_2")
+        radar_youtube._CANALES_INICIALIZADOS.clear()
+        radar_youtube._RADAR_INICIALIZADO = False
 
     def tearDown(self):
         radar_youtube.RADAR_DB_PATH = self.orig_db_path
@@ -32,6 +34,8 @@ class TestRadarAntiDuplicados(unittest.TestCase):
         with _MEMORIA_LOCK:
             _VIDEOS_EN_PROCESO.clear()
             _VIDEOS_VISTOS_MEMORIA.clear()
+        radar_youtube._CANALES_INICIALIZADOS.clear()
+        radar_youtube._RADAR_INICIALIZADO = False
 
     def test_radar_lock_evita_ejecucion_concurrente(self):
         """Si un hilo tiene adquirido el lock, otro hilo que intente chequear_canales retorna 0 de inmediato."""
@@ -89,6 +93,72 @@ class TestRadarAntiDuplicados(unittest.TestCase):
         self.assertEqual(len(guardados), 150)
         self.assertEqual(guardados[-1], "MohAUFtPS2U")
         self.assertNotIn("OLD_000", guardados)
+
+    @patch("radar_youtube.sincronizar_github_vistos")
+    @patch("radar_youtube.extraer_videos_canal")
+    def test_semilla_silenciosa_reintenta_si_falla_arranque(self, mock_extraer, mock_gh):
+        """Si un canal devuelve [] en el arranque, no se marca inicializado y el siguiente ciclo lo siembra en silencio."""
+        mock_extraer.return_value = []
+        enviados = []
+        cant_1 = chequear_canales(lambda *a, **kw: (enviados.append(a), 1)[1], 12345, es_arranque=True)
+        self.assertEqual(cant_1, 0)
+        self.assertFalse(radar_youtube.esta_inicializado())
+
+        mock_extraer.return_value = [
+            {"video_id": "SEED_OK_1", "titulo": "Video Arranque", "published_text": "hace 5 minutos", "published_dt": None, "link": "https://youtu.be/SEED_OK_1"}
+        ]
+        cant_2 = chequear_canales(
+            lambda *a, **kw: (enviados.append(a), 1)[1],
+            12345,
+            es_arranque=(not radar_youtube.esta_inicializado()),
+        )
+        self.assertEqual(cant_2, 0)
+        self.assertEqual(len(enviados), 0)
+        self.assertTrue(radar_youtube.esta_inicializado())
+        with _MEMORIA_LOCK:
+            self.assertIn("SEED_OK_1", _VIDEOS_VISTOS_MEMORIA)
+
+    @patch("radar_youtube.sincronizar_github_vistos")
+    @patch("radar_youtube.extraer_videos_canal")
+    def test_sin_fecha_no_anuncia_a_ciegas(self, mock_extraer, mock_gh):
+        """Un video sin published_dt y sin published_text nunca debe anunciarse a ciegas (idx < 2 eliminado)."""
+        mock_extraer.return_value = [
+            {"video_id": "NO_DATE_1", "titulo": "Sin Fecha", "published_text": "", "published_dt": None, "link": "https://youtu.be/NO_DATE_1"}
+        ]
+        enviados = []
+        cant = chequear_canales(lambda *a, **kw: (enviados.append(a), 1)[1], 12345, es_arranque=False)
+        self.assertEqual(cant, 0)
+        self.assertEqual(len(enviados), 0)
+        with _MEMORIA_LOCK:
+            self.assertIn("NO_DATE_1", _VIDEOS_VISTOS_MEMORIA)
+
+    def test_sincronizar_github_vistos_idempotente_sin_put(self):
+        """Si todos los IDs locales ya existen en GitHub, no debe emitirse ningún PUT."""
+        import base64
+        from unittest.mock import MagicMock
+
+        contenido_b64 = base64.b64encode(json.dumps(["ID_A", "ID_B"]).encode("utf-8")).decode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps({"sha": "abc123", "content": contenido_b64}).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_dummy"}), \
+             patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
+            ok = radar_youtube.sincronizar_github_vistos(["ID_A", "ID_B"])
+            self.assertTrue(ok)
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(mock_open.call_args.args[0].get_method(), "GET")
+
+    def test_radar_vistos_json_contiene_ids_recientes(self):
+        """data/radar_vistos.json debe ser válido, tener <=150 elementos e incluir bDxej5uIhzI e I8VEuUw8RBA."""
+        ruta_real = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "radar_vistos.json")
+        with open(ruta_real, "r", encoding="utf-8") as f:
+            datos = json.load(f)
+        self.assertIsInstance(datos, list)
+        self.assertLessEqual(len(datos), 150)
+        self.assertIn("bDxej5uIhzI", datos)
+        self.assertIn("I8VEuUw8RBA", datos)
 
 
 if __name__ == "__main__":

@@ -47,11 +47,12 @@ _GITHUB_SYNC_LOCK = threading.Lock()
 _VIDEOS_EN_PROCESO = set()
 _VIDEOS_VISTOS_MEMORIA = set()
 _RADAR_INICIALIZADO = False
+_CANALES_INICIALIZADOS = set()
 
 
 def esta_inicializado() -> bool:
-    """Indica si el radar ya completó su sincronización inicial de arranque en este proceso."""
-    return _RADAR_INICIALIZADO
+    """Indica si todos los canales completaron su sincronización silenciosa inicial en este proceso."""
+    return bool(_RADAR_INICIALIZADO and len(_CANALES_INICIALIZADOS) >= len(CANALES_RADAR))
 
 
 def cargar_vistos() -> list:
@@ -177,6 +178,11 @@ def sincronizar_github_vistos(vistos: list) -> bool:
                         if isinstance(parsed, list):
                             remotos = [str(x) for x in parsed]
 
+                remotos_set = set(remotos)
+                hay_nuevos = any(str(v) and str(v) not in remotos_set for v in vistos)
+                if not hay_nuevos:
+                    return True
+
                 # Fusionar preservando orden cronológico (remotos antiguos + nuevos al final)
                 unicos = []
                 seen = set()
@@ -230,6 +236,11 @@ def precargar_audio_segundo_plano(vid: str, titulo: str = "") -> None:
     y alimentar media-cache automáticamente.
     """
     if _es_entorno_render():
+        token_gh = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if not token_gh:
+            print(f"ℹ️ Radar YouTube: Precarga de {vid} omitida en Render (sin GITHUB_TOKEN).")
+            return
+
         def _offload_gh():
             try:
                 from bot_comandos import _disparar_workflow_descarga_youtube
@@ -654,6 +665,19 @@ def extraer_videos_canal(canal: dict) -> list:
     except Exception as e_web:
         print(f"Nota extrayendo web ({canal.get('nombre')}): {e_web}")
 
+    # Tier 1b: Pestaña /streams para capturar y sembrar directos recientes aunque el RSS devuelva 503
+    if url_canal.rstrip("/").endswith("/videos"):
+        url_streams = url_canal.rstrip("/")[:-7] + "/streams"
+        try:
+            streams_vids = extraer_videos_web(url_streams)
+            for v in streams_vids:
+                vid = v["video_id"]
+                if vid not in por_id:
+                    por_id[vid] = v
+                    videos.append(v)
+        except Exception as e_str:
+            print(f"Nota extrayendo streams ({canal.get('nombre')}): {e_str}")
+
     # Tier 2: XML RSS Feed (enriquece timestamps exactos o agrega si web falló)
     if canal.get("id"):
         try:
@@ -699,7 +723,22 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
         for canal in CANALES_RADAR:
             anunciados_canal = 0
             try:
+                canal_key = str(canal.get("id") or canal.get("nombre") or "")
                 entradas = extraer_videos_canal(canal)
+                canal_en_arranque = es_arranque and (canal_key not in _CANALES_INICIALIZADOS)
+                if canal_en_arranque:
+                    if entradas:
+                        for datos_ini in entradas:
+                            vid_ini = datos_ini["video_id"]
+                            with _MEMORIA_LOCK:
+                                if vid_ini not in vistos and vid_ini not in nuevos_vistos and vid_ini not in _VIDEOS_VISTOS_MEMORIA:
+                                    _VIDEOS_VISTOS_MEMORIA.add(vid_ini)
+                                    nuevos_vistos.append(vid_ini)
+                                else:
+                                    _VIDEOS_VISTOS_MEMORIA.add(vid_ini)
+                        _CANALES_INICIALIZADOS.add(canal_key)
+                    continue
+
                 for idx, datos in enumerate(entradas):
                     vid = datos["video_id"]
                     dt_pub = datos.get("published_dt")
@@ -713,15 +752,6 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                     # Si es la primera vez absoluta que se inicializa la BD (0 videos registrados),
                     # registrar existentes en silencio para no spamear todo el histórico
                     if es_primera_vez:
-                        with _MEMORIA_LOCK:
-                            _VIDEOS_VISTOS_MEMORIA.add(vid)
-                        nuevos_vistos.append(vid)
-                        continue
-
-                    # En arranque del bot (deploy/reinicio/despertar de Render con disco efímero):
-                    # Registrar en silencio los videos ya existentes en el feed para blindar contra
-                    # bucles infinitos de anuncios duplicados si Render se reinicia o no tiene GITHUB_TOKEN.
-                    if es_arranque:
                         with _MEMORIA_LOCK:
                             _VIDEOS_VISTOS_MEMORIA.add(vid)
                         nuevos_vistos.append(vid)
@@ -759,9 +789,11 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
                         continue
                     elif evaluar_recencia_texto(pub_txt):
                         es_reciente = True
-                    elif idx < 2:
-                        es_reciente = True
                     else:
+                        # Sin fecha verificable ni texto de recencia <2h: registrar en silencio y nunca anunciar a ciegas
+                        with _MEMORIA_LOCK:
+                            _VIDEOS_VISTOS_MEMORIA.add(vid)
+                        nuevos_vistos.append(vid)
                         continue
 
                     # Reservar el video en proceso para evitar duplicados si otra llamada llega
@@ -851,10 +883,9 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
 
         if len(nuevos_vistos) > len(vistos):
             guardar_vistos(nuevos_vistos)
-            if anunciados > 0:
-                sincronizar_github_vistos(nuevos_vistos)
+            sincronizar_github_vistos(nuevos_vistos)
 
-        if es_arranque:
+        if len(_CANALES_INICIALIZADOS) >= len(CANALES_RADAR):
             global _RADAR_INICIALIZADO
             _RADAR_INICIALIZADO = True
 
@@ -864,7 +895,7 @@ def chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_fun
 
 
 def radar_loop(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_func=None):
-    # En arranque: chequear canales (anunciará videos genuinamente nuevos y recientes <6h que no estuvieran en vistos)
+    # En arranque: sembrar canales en silencio para evitar anuncios duplicados tras reinicios
     try:
         cant_init = chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_func=bot_enviar_foto_func, es_arranque=True)
         print(f"📡 Radar YouTube: Chequeo inicial de arranque completado ({cant_init} nuevos anunciados).")
@@ -874,7 +905,12 @@ def radar_loop(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_func=None
     while True:
         try:
             time.sleep(60)  # Cada 60 segundos (1 minuto) para detección casi instantánea
-            chequear_canales(bot_enviar_mensaje_func, chat_id_grupo, bot_enviar_foto_func=bot_enviar_foto_func, es_arranque=False)
+            chequear_canales(
+                bot_enviar_mensaje_func,
+                chat_id_grupo,
+                bot_enviar_foto_func=bot_enviar_foto_func,
+                es_arranque=(not esta_inicializado()),
+            )
         except Exception as e:
             print(f"⚠️ Error en loop radar YouTube: {e}")
             time.sleep(30)

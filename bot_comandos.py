@@ -1493,6 +1493,27 @@ class HealthHandler(BaseHTTPRequestHandler):
             )
             self.wfile.write(diag_txt.encode("utf-8"))
             return
+        if self.path.startswith("/estado_radar"):
+            try:
+                from radar_youtube import (
+                    cargar_vistos,
+                    esta_inicializado,
+                    _CANALES_INICIALIZADOS,
+                    CANALES_RADAR,
+                )
+                vistos_r = cargar_vistos()
+                self._send_json(200, {
+                    "status": "ok",
+                    "inicializado": esta_inicializado(),
+                    "canales_inicializados": sorted(list(_CANALES_INICIALIZADOS)),
+                    "total_canales": len(CANALES_RADAR),
+                    "total_vistos": len(vistos_r),
+                    "ultimos_vistos": vistos_r[-10:],
+                    "github_token_configurado": bool(GITHUB_TOKEN),
+                })
+            except Exception as e_er:
+                self._send_json(500, {"status": "error", "message": str(e_er)})
+            return
         if self.path.startswith("/diag"):
             try:
                 allowed_types = urllib.parse.quote(json.dumps(["message", "edited_message", "callback_query"]))
