@@ -226,11 +226,22 @@ def _es_entorno_render() -> bool:
 
 def precargar_audio_segundo_plano(vid: str, titulo: str = "") -> None:
     """Pre-extrae el audio MP3 en segundo plano tan pronto se anuncia el video.
-    En Render se omite para evitar OOM (512 MB RAM) con transmisiones largas;
-    el centinela local (media-cache) se encarga de la precarga de MP3.
+    En Render delega la descarga al workflow auxiliar de GitHub Actions para evitar OOM (512 MB RAM)
+    y alimentar media-cache automáticamente.
     """
     if _es_entorno_render():
-        print(f"ℹ️ Radar YouTube: Omitiendo precarga pesada de audio en Render ({vid}); lo gestiona media-cache.")
+        def _offload_gh():
+            try:
+                from bot_comandos import _disparar_workflow_descarga_youtube
+                ok = _disparar_workflow_descarga_youtube(vid, programar=False)
+                if ok:
+                    print(f"☁️ Radar YouTube: Precarga de {vid} delegada a GitHub Actions (media-cache).")
+                else:
+                    print(f"ℹ️ Radar YouTube: Precarga de {vid} omitida en Render (sin GITHUB_TOKEN o en cooldown).")
+            except Exception as e_off:
+                print(f"Nota delegando precarga en nube de {vid}: {e_off}")
+
+        threading.Thread(target=_offload_gh, daemon=True).start()
         return
 
     def _run():

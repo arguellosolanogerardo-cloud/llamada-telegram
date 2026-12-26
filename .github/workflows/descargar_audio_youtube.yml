@@ -1,0 +1,118 @@
+name: Descargar Audio YouTube
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_id:
+        description: 'ID o URL del video de YouTube'
+        required: true
+        type: string
+      programar:
+        description: 'Programar automaticamente como tarea/audio adicional (true/false)'
+        required: false
+        default: 'false'
+        type: string
+      chat_id:
+        description: 'ID del chat de Telegram destino'
+        required: false
+        default: ''
+        type: string
+      user_id:
+        description: 'ID del usuario administrador solicitante'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: yt-dl-${{ github.event.inputs.video_id }}
+  cancel-in-progress: false
+
+jobs:
+  descargar-y-programar:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependencias
+        run: pip install -U yt-dlp requests imageio-ffmpeg
+      - name: Descargar audio limpio y subir a media-cache
+        id: dl
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ inputs.chat_id != '' && inputs.chat_id || secrets.CHAT_ID || secrets.TG_GROUP }}
+          TG_GROUP: ${{ secrets.TG_GROUP }}
+          RAW_VIDEO_ID: ${{ inputs.video_id }}
+          PROGRAMAR_FLAG: ${{ inputs.programar }}
+        run: |
+          python - <<'PY'
+          import os, re, json, time, subprocess, urllib.request
+          from bot_comandos import (
+              descargar_audio_youtube_robusto,
+              procesar_programacion_yttarea,
+              enviar_mensaje,
+          )
+
+          raw = (os.environ.get("RAW_VIDEO_ID") or "").strip()
+          m = re.search(r"(?:v=|\/|youtu\.be\/|shorts\/|live\/)([a-zA-Z0-9_-]{11})", raw)
+          vid = m.group(1) if m else raw
+          programar = (os.environ.get("PROGRAMAR_FLAG") or "false").strip().lower() in ("true", "1", "si", "yes")
+          chat_id = (os.environ.get("CHAT_ID") or os.environ.get("TG_GROUP") or "-1002963691819").strip()
+
+          print(f"Procesando descarga auxiliar para video ID: {vid} (programar={programar})")
+          ruta, origen = descargar_audio_youtube_robusto(vid, permitir_offload_gh=False)
+
+          if ruta and os.path.exists(ruta) and os.path.getsize(ruta) > 1000:
+              mb = round(os.path.getsize(ruta) / (1024 * 1024), 2)
+              print(f"✅ Audio listo ({origen}): {ruta} ({mb} MB)")
+              subprocess.run(["git", "config", "--global", "user.name", "github-actions[bot]"], check=False)
+              subprocess.run(["git", "config", "--global", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
+              res_mc = subprocess.run(
+                  ["python", "media_cache_sync.py", "--merge", "--max-cache", "10", ruta],
+                  check=False,
+              )
+              if res_mc.returncode != 0:
+                  print(f"⚠️ media_cache_sync devolvió código {res_mc.returncode}")
+
+              if programar:
+                  render_ok = False
+                  url_prog = f"https://bot-meditaciones.onrender.com/programar_yt?vid={vid}"
+                  for intento in range(1, 4):
+                      try:
+                          req = urllib.request.Request(url_prog, headers={"User-Agent": "GHActionsYTDL"})
+                          with urllib.request.urlopen(req, timeout=25) as r:
+                              if r.status == 200:
+                                  print(f"✅ Render respondió 200 OK en intento {intento}: {r.read().decode('utf-8', errors='ignore')}")
+                                  render_ok = True
+                                  break
+                      except Exception as e_r:
+                          print(f"Nota intento {intento} llamando a Render /programar_yt: {e_r}")
+                      time.sleep(5)
+
+                  if not render_ok:
+                      print("ℹ️ Render no respondió; ejecutando procesar_programacion_yttarea localmente en GitHub Actions...")
+                      procesar_programacion_yttarea(vid, chat_destino=chat_id)
+          else:
+              print(f"❌ No se pudo descargar el audio para {vid} desde la nube.")
+              if programar and chat_id:
+                  teclado = {
+                      "inline_keyboard": [
+                          [{"text": "🔄 Reintentar Programar", "callback_data": f"yttarea_{vid}"}]
+                      ]
+                  }
+                  enviar_mensaje(
+                      chat_id,
+                      f"⚠️ **No se pudo descargar el audio de YouTube ni desde el servidor auxiliar en la nube.**\n"
+                      f"❌ **NO quedó programado como audio adicional** (la lista de hoy no fue modificada).\n\n"
+                      f"📺 https://www.youtube.com/watch?v={vid}\n\n"
+                      f"💡 *Puedes presionar Reintentar o enviar el archivo MP3 directamente al grupo para encolarlo.*",
+                      reply_markup=teclado,
+                  )
+              raise SystemExit(1)
+          PY

@@ -42,7 +42,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install telethon py-tgcalls pillow reportlab edge-tts requests faster-whisper "av<17"
+      - run: pip install telethon py-tgcalls pillow reportlab edge-tts requests faster-whisper "av<17" yt-dlp
       - name: Pre-cargar modelo local faster-whisper para subtítulos karaoke
         if: github.event_name != 'push'
         run: |

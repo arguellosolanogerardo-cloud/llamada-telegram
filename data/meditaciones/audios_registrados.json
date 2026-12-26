@@ -732,8 +732,8 @@
     "tipo": "MENSAJE",
     "titulo": "Quien isisio la división en los grupos",
     "maestro": "JESUS MARIO CARRILLO DURAN",
-    "fecha": "03/12/2026",
-    "fecha_tarea_admin": "03/12/2026",
+    "fecha": "25/12/2026",
+    "fecha_tarea_admin": "25/12/2026",
     "url_youtube": "https://www.youtube.com/watch?v=Ovq_Ok_8yc0",
     "video_id": "Ovq_Ok_8yc0",
     "fuente": "YOUTUBE",
@@ -926,6 +926,70 @@
     "titulo": "Estamos en el ultimo llamado, estamos en el umbral del cambio",
     "fecha": "05/29/20",
     "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1071": {
+    "numero": 1071,
+    "tipo": "MEDITACION",
+    "titulo": "El planeta va a cambiar de dimension, por eso les hemos estado llamando y enseñando a Pensar",
+    "fecha": "05/22/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "1071": {
+    "numero": 1071,
+    "tipo": "MEDITACION",
+    "titulo": "El planeta va a cambiar de dimension, por eso les hemos estado llamando y enseñando a Pensar",
+    "fecha": "05/22/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1070": {
+    "numero": 1070,
+    "tipo": "MEDITACION",
+    "titulo": "Esta sucediendo todo lo que se pronostico",
+    "fecha": "05/09/20",
+    "maestro": "A-zen",
+    "detectado_como": "MEDITACION"
+  },
+  "1070": {
+    "numero": 1070,
+    "tipo": "MEDITACION",
+    "titulo": "Esta sucediendo todo lo que se pronostico",
+    "fecha": "05/09/20",
+    "maestro": "A-zen",
+    "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1069": {
+    "numero": 1069,
+    "tipo": "MEDITACION",
+    "titulo": "¿Quien creo las pandemias?",
+    "fecha": "05/08/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "1069": {
+    "numero": 1069,
+    "tipo": "MEDITACION",
+    "titulo": "¿Quien creo las pandemias?",
+    "fecha": "05/08/20",
+    "maestro": "Alaniso",
+    "detectado_como": "MEDITACION"
+  },
+  "MEDITACION_1068": {
+    "numero": 1068,
+    "tipo": "MEDITACION",
+    "titulo": "El tiempo se marcó con el tiempo que ahora viven",
+    "fecha": "05/01/20",
+    "maestro": "Alan",
+    "detectado_como": "MEDITACION"
+  },
+  "1068": {
+    "numero": 1068,
+    "tipo": "MEDITACION",
+    "titulo": "El tiempo se marcó con el tiempo que ahora viven",
+    "fecha": "05/01/20",
+    "maestro": "Alan",
     "detectado_como": "MEDITACION"
   }
 }

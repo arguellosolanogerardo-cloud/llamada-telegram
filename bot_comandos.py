@@ -399,8 +399,182 @@ def _asegurar_ytdlp_actualizado() -> None:
             pass
 
 
-def descargar_audio_youtube_robusto(vid_target: str, titulo_pista: str = "", progreso_callback = None) -> tuple[str | None, str]:
-    """Descarga el audio remasterizado y limpiado directamente de YouTube con la máxima calidad y reporte de progreso."""
+_GH_DL_LOCK = threading.Lock()
+_GH_DL_DISPATCHED: dict[tuple[str, bool], float] = {}
+
+
+def _disparar_workflow_descarga_youtube(vid_target: str, programar: bool = False, chat_id=None, user_id=None) -> bool:
+    """Dispara el workflow auxiliar en GitHub Actions para descargar el audio desde una IP no bloqueada."""
+    vid_target = str(vid_target or "").strip()
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+    if not vid_target or not token or os.environ.get("GITHUB_ACTIONS"):
+        return False
+
+    clave = (vid_target, bool(programar))
+    ahora = time.time()
+    with _GH_DL_LOCK:
+        ultimo = _GH_DL_DISPATCHED.get(clave, 0.0)
+        if ahora - ultimo < 120.0:
+            log_debug(f"Workflow descargar_audio_youtube para {vid_target} (programar={programar}) en cooldown.")
+            return False
+        _GH_DL_DISPATCHED[clave] = ahora
+
+    try:
+        url_gh = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/actions/workflows/descargar_audio_youtube.yml/dispatches"
+        payload = json.dumps({
+            "ref": "main",
+            "inputs": {
+                "video_id": vid_target,
+                "programar": "true" if programar else "false",
+                "chat_id": str(chat_id or ""),
+                "user_id": str(user_id or ""),
+            },
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url_gh,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.v3+json",
+                "User-Agent": "BotLlamadasTelegram",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            ok = resp.status in (200, 201, 204)
+            if ok:
+                log_debug(f"☁️ Workflow descargar_audio_youtube.yml disparado para {vid_target} (programar={programar}).")
+            return ok
+    except Exception as e_gh:
+        with _GH_DL_LOCK:
+            _GH_DL_DISPATCHED.pop(clave, None)
+        log_debug(f"Nota disparando workflow descargar_audio_youtube ({vid_target}): {e_gh}")
+        return False
+
+
+def _descargar_desde_media_cache(
+    vid_target: str,
+    cache_clean: str,
+    max_reintentos: int = 2,
+    pausa_seg: float = 3.0,
+    progreso_callback=None,
+) -> str | None:
+    """Descarga atómicamente yt_clean_<vid>.mp3 desde GitHub Raw (media-cache o main)."""
+    urls_raw_git = [
+        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/media-cache/data/meditaciones/yt_clean_{vid_target}.mp3",
+        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/yt_clean_{vid_target}.mp3",
+    ]
+    tmp_path = f"{cache_clean}.tmp.{os.getpid()}.{threading.get_ident()}"
+    for intento_cdn in range(max(1, int(max_reintentos))):
+        for url_raw_git in urls_raw_git:
+            try:
+                url_nocache = f"{url_raw_git}?t={int(time.time())}"
+                req_cdn = urllib.request.Request(url_nocache, headers={"User-Agent": "BotTelegram/1.0"})
+                with urllib.request.urlopen(req_cdn, timeout=35) as resp:
+                    if resp.status == 200:
+                        with open(tmp_path, "wb") as f_out:
+                            while True:
+                                chunk = resp.read(65536)
+                                if not chunk:
+                                    break
+                                f_out.write(chunk)
+                        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
+                            os.replace(tmp_path, cache_clean)
+                            log_debug(f"✅ Audio {vid_target} descargado instantáneamente desde GitHub CDN ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
+                            if progreso_callback:
+                                try:
+                                    progreso_callback(100, "⚡ *¡Audio oficial verificado y listo!*")
+                                except Exception:
+                                    pass
+                            return cache_clean
+            except Exception as e_cdn_err:
+                log_debug(f"Nota intento {intento_cdn + 1} CDN ({vid_target}): {e_cdn_err}")
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+        if intento_cdn < max_reintentos - 1:
+            if progreso_callback:
+                try:
+                    p_espera = min(72, 20 + int((intento_cdn + 1) * (50 / max(1, max_reintentos))))
+                    progreso_callback(p_espera, f"⏳ *Sincronizando audio oficial con el servidor ({intento_cdn + 1}/{max_reintentos})...*")
+                except Exception:
+                    pass
+            time.sleep(pausa_seg)
+    return None
+
+
+def _obtener_file_id_youtube_registrado(vid_target: str) -> str | None:
+    """Devuelve el file_id registrado en Telegram para un video de YouTube si existe."""
+    try:
+        db_aud = cargar_audios_registrados()
+        if not isinstance(db_aud, dict):
+            return None
+        for clave in (f"YT_CLEAN_{vid_target}", f"YT_{vid_target}"):
+            reg = db_aud.get(clave)
+            if isinstance(reg, dict) and reg.get("file_id"):
+                return str(reg["file_id"]).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _descargar_desde_telegram_file_id(vid_target: str, cache_clean: str) -> str | None:
+    """Intenta descargar el MP3 usando un file_id registrado en Telegram Bot API (límite 20 MB)."""
+    if not BOT_TOKEN:
+        return None
+    file_id = _obtener_file_id_youtube_registrado(vid_target)
+    if not file_id:
+        return None
+    tmp_path = f"{cache_clean}.tg.{os.getpid()}.{threading.get_ident()}"
+    try:
+        url_meta = f"https://api.telegram.org/bot{BOT_TOKEN}/getFile?file_id={urllib.parse.quote(file_id)}"
+        req_m = urllib.request.Request(url_meta, headers={"User-Agent": "BotTelegram/1.0"})
+        with urllib.request.urlopen(req_m, timeout=15) as r_m:
+            data = json.loads(r_m.read().decode("utf-8"))
+        if not data.get("ok"):
+            return None
+        res_f = data.get("result") or {}
+        file_path = res_f.get("file_path")
+        file_size = int(res_f.get("file_size") or 0)
+        if not file_path or file_size > 20 * 1024 * 1024:
+            return None
+        url_dl = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+        req_d = urllib.request.Request(url_dl, headers={"User-Agent": "BotTelegram/1.0"})
+        with urllib.request.urlopen(req_d, timeout=40) as resp:
+            if resp.status == 200:
+                with open(tmp_path, "wb") as f_out:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f_out.write(chunk)
+        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
+            os.replace(tmp_path, cache_clean)
+            log_debug(f"✅ Audio {vid_target} recuperado desde Telegram file_id ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
+            return cache_clean
+    except Exception as e_tg:
+        log_debug(f"Nota descargando {vid_target} desde Telegram file_id: {e_tg}")
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+    return None
+
+
+def descargar_audio_youtube_robusto(
+    vid_target: str,
+    titulo_pista: str = "",
+    progreso_callback=None,
+    permitir_offload_gh: bool = True,
+) -> tuple[str | None, str]:
+    """Descarga el audio remasterizado y limpiado directamente de YouTube con múltiples capas de respaldo."""
     if not vid_target:
         return (None, "")
 
@@ -419,44 +593,25 @@ def descargar_audio_youtube_robusto(vid_target: str, titulo_pista: str = "", pro
                 pass
         return (cache_clean, "YOUTUBE")
 
-    # 1b. Fallback GitHub Raw CDN (prioriza rama dedicada media-cache, con respaldo en main)
-    urls_raw_git = [
-        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/media-cache/data/meditaciones/yt_clean_{vid_target}.mp3",
-        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/yt_clean_{vid_target}.mp3",
-    ]
-    max_reintentos_cdn = 6 if progreso_callback else 4
-    for intento_cdn in range(max_reintentos_cdn):
-        for url_raw_git in urls_raw_git:
+    # 1a. Caché en Telegram (instantáneo si ya existe file_id <= 20 MB)
+    if _descargar_desde_telegram_file_id(vid_target, cache_clean):
+        if progreso_callback:
             try:
-                url_nocache = f"{url_raw_git}?t={int(time.time())}"
-                req_cdn = urllib.request.Request(url_nocache, headers={"User-Agent": "BotTelegram/1.0"})
-                with urllib.request.urlopen(req_cdn, timeout=35) as resp:
-                    if resp.status == 200:
-                        with open(cache_clean, "wb") as f_out:
-                            while True:
-                                chunk = resp.read(65536)
-                                if not chunk:
-                                    break
-                                f_out.write(chunk)
-                        if os.path.exists(cache_clean) and os.path.getsize(cache_clean) > 1000:
-                            log_debug(f"✅ Audio {vid_target} descargado instantáneamente desde GitHub CDN ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
-                            if progreso_callback:
-                                try:
-                                    progreso_callback(100, "⚡ *¡Audio oficial verificado y listo!*")
-                                except Exception:
-                                    pass
-                            return (cache_clean, "YOUTUBE")
-            except Exception as e_cdn_err:
-                log_debug(f"Nota intento {intento_cdn + 1} CDN ({vid_target}): {e_cdn_err}")
+                progreso_callback(100, "⚡ *¡Audio recuperado al instante desde Telegram!*")
+            except Exception:
+                pass
+        return (cache_clean, "TELEGRAM")
 
-        if intento_cdn < max_reintentos_cdn - 1:
-            if progreso_callback:
-                try:
-                    p_espera = min(65, 20 + intento_cdn * 9)
-                    progreso_callback(p_espera, f"⏳ *Sincronizando audio oficial con el servidor ({intento_cdn + 1}/{max_reintentos_cdn})...*")
-                except Exception:
-                    pass
-            time.sleep(4)
+    # 1b. Fallback GitHub Raw CDN (prioriza rama dedicada media-cache, con respaldo en main)
+    max_reintentos_cdn = 3 if progreso_callback else 2
+    if _descargar_desde_media_cache(
+        vid_target,
+        cache_clean,
+        max_reintentos=max_reintentos_cdn,
+        pausa_seg=2.0,
+        progreso_callback=progreso_callback,
+    ):
+        return (cache_clean, "YOUTUBE")
 
     # Purgar cualquier caché antiguo
     for cache_antiguo in (
@@ -570,101 +725,46 @@ def descargar_audio_youtube_robusto(vid_target: str, titulo_pista: str = "", pro
         except Exception:
             pass
 
-    # Intento 1: VisionOS / Android VR (Audio directo sin SABR ni bloqueo de bots)
-    cmd1 = [
-        sys.executable, "-m", "yt_dlp",
-        "--force-ipv4",
-        "--geo-bypass",
-        "--http-chunk-size", "10M",
-        "-N", "4",
-        "--extractor-args", "youtube:player_client=visionos,android_vr",
-        "-f", "ba[ext=m4a]/ba[ext=webm]/ba/b",
-        "--no-playlist",
-        "--no-check-certificates",
-        "--socket-timeout", "25",
-        "--retries", "2",
-    ] + cookie_args + plugin_args + [
-        "--output", raw_out_tmpl,
-        url_yt
+    # Detectar runtime JavaScript para habilitar solver EJS si está disponible
+    js_runtime_args = []
+    if shutil.which("node") or shutil.which("deno") or shutil.which("bun"):
+        js_runtime_args = ["--remote-components", "ejs:github"]
+
+    estrategias_yt = [
+        ("VisionOS/AndroidVR IPv4", ["--force-ipv4", "--geo-bypass", "--extractor-args", "youtube:player_client=visionos,android_vr", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/b"]),
+        ("TV/Android IPv4", ["--force-ipv4", "--geo-bypass", "--extractor-args", "youtube:player_client=tv,android", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"]),
+        ("AndroidVR/iOS/MWeb DualStack", ["--geo-bypass", "--extractor-args", "youtube:player_client=android_vr,ios,mweb", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"]),
+        ("WebEmbedded/Safari IPv4", ["--force-ipv4", "--extractor-args", "youtube:player_client=web_embedded,web_safari", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"]),
     ]
 
     exito_yt = False
-    try:
-        log_debug(f"Iniciando extracción de YouTube para {vid_target} (Intento 1: VisionOS)...")
-        rc1, err1 = _ejecutar_cmd_ytdlp(cmd1, progreso_callback, timeout_seg=120)
-        matches1 = glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*"))
-        if rc1 == 0 and any(os.path.getsize(m) > 1000 for m in matches1):
-            exito_yt = True
-        else:
-            for m in matches1:
-                try:
-                    os.remove(m)
-                except Exception:
-                    pass
-    except Exception as e1:
-        log_debug(f"Error yt-dlp intento 1 ({vid_target}): {e1}")
-
-    # Intento 2: Android client fallback
-    if not exito_yt:
-        cmd2 = [
+    for idx_e, (nombre_est, extra_args) in enumerate(estrategias_yt, 1):
+        cmd_e = [
             sys.executable, "-m", "yt_dlp",
-            "--force-ipv4",
-            "--geo-bypass",
             "--http-chunk-size", "10M",
             "-N", "4",
-            "--extractor-args", "youtube:player_client=android",
-            "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best",
             "--no-playlist",
             "--no-check-certificates",
             "--socket-timeout", "25",
             "--retries", "2",
-        ] + cookie_args + plugin_args + [
+        ] + extra_args + js_runtime_args + cookie_args + plugin_args + [
             "--output", raw_out_tmpl,
             url_yt
         ]
         try:
-            log_debug(f"Iniciando extracción de YouTube para {vid_target} (Intento 2: Android)...")
-            rc2, err2 = _ejecutar_cmd_ytdlp(cmd2, progreso_callback, timeout_seg=120)
-            matches2 = glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*"))
-            if rc2 == 0 and any(os.path.getsize(m) > 1000 for m in matches2):
+            log_debug(f"Iniciando extracción de YouTube para {vid_target} (Intento {idx_e}: {nombre_est})...")
+            rc_e, _ = _ejecutar_cmd_ytdlp(cmd_e, progreso_callback, timeout_seg=75)
+            matches_e = glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*"))
+            if rc_e == 0 and any(os.path.getsize(m) > 1000 for m in matches_e):
                 exito_yt = True
-            else:
-                for m in matches2:
-                    try:
-                        os.remove(m)
-                    except Exception:
-                        pass
-        except Exception as e2:
-            log_debug(f"Error yt-dlp intento 2 ({vid_target}): {e2}")
-
-    # Intento 3: Web Embedded + Android fallback
-    if not exito_yt:
-        cmd3 = [
-            sys.executable, "-m", "yt_dlp",
-            "--force-ipv4",
-            "--extractor-args", "youtube:player_client=web_embedded,android",
-            "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best",
-            "--no-playlist",
-            "--no-check-certificates",
-            "--socket-timeout", "25",
-        ] + cookie_args + plugin_args + [
-            "--output", raw_out_tmpl,
-            url_yt
-        ]
-        try:
-            log_debug(f"Iniciando extracción de YouTube para {vid_target} (Intento 3: Web Embedded)...")
-            rc3, err3 = _ejecutar_cmd_ytdlp(cmd3, progreso_callback, timeout_seg=120)
-            matches3 = glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*"))
-            if rc3 == 0 and any(os.path.getsize(m) > 1000 for m in matches3):
-                exito_yt = True
-            else:
-                for m in matches3:
-                    try:
-                        os.remove(m)
-                    except Exception:
-                        pass
-        except Exception as e3:
-            log_debug(f"Error yt-dlp intento 3 ({vid_target}): {e3}")
+                break
+            for m in matches_e:
+                try:
+                    os.remove(m)
+                except Exception:
+                    pass
+        except Exception as e_est:
+            log_debug(f"Error yt-dlp intento {idx_e} ({vid_target}): {e_est}")
 
     # 3. Conversión a MP3 limpio
     raw_files = [m for m in glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*")) if os.path.getsize(m) > 1000]
@@ -739,6 +839,25 @@ def descargar_audio_youtube_robusto(vid_target: str, titulo_pista: str = "", pro
             return (cache_clean, "YOUTUBE")
         except Exception:
             return (archivo_final, "YOUTUBE")
+
+    # 4. Cloud Offload: si falló localmente (ej. IP datacenter bloqueada), delegar a GitHub Actions
+    if permitir_offload_gh and not os.environ.get("GITHUB_ACTIONS"):
+        token_gh = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+        if token_gh:
+            if progreso_callback:
+                try:
+                    progreso_callback(35, "☁️ *YouTube bloqueó la descarga directa; activando servidor auxiliar en la nube...*")
+                except Exception:
+                    pass
+            if _disparar_workflow_descarga_youtube(vid_target, programar=False):
+                if _descargar_desde_media_cache(
+                    vid_target,
+                    cache_clean,
+                    max_reintentos=14,
+                    pausa_seg=5.0,
+                    progreso_callback=progreso_callback,
+                ):
+                    return (cache_clean, "YOUTUBE_CLOUD")
 
     log_debug(f"❌ Extracción de YouTube falló para {vid_target}.")
     return (None, "")
@@ -1311,6 +1430,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json(200, {"status": "empty", "peaks": []})
             return
+        if self.path.startswith("/logs"):
             self.send_response(200)
             self.send_header("Content-type", "text/plain; charset=utf-8")
             self.end_headers()
@@ -3623,15 +3743,60 @@ def procesar_programacion_yttarea(vid_tarea: str, u_admin_id: int | str = None, 
 
         # Descargar o reutilizar audio en disco de forma robusta
         archivo_descargado, origen_descarga = descargar_audio_youtube_robusto(vid_tarea, tit_found)
+        fid_respaldo = None
 
         if not archivo_descargado or not os.path.exists(archivo_descargado) or os.path.getsize(archivo_descargado) < 1000:
+            # Respaldo 1: reutilizar file_id existente en Telegram (aunque supere el límite de 20 MB de Bot API getFile)
+            fid_respaldo = _obtener_file_id_youtube_registrado(vid_tarea)
+            if fid_respaldo:
+                origen_descarga = "TELEGRAM"
+                log_debug(f"⚡ Reutilizando file_id de Telegram para programar {vid_tarea} («{tit_found}»).")
+            else:
+                # Respaldo 2: offload a GitHub Actions con auto-programación
+                token_gh = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+                if token_gh and not os.environ.get("GITHUB_ACTIONS"):
+                    disparado = _disparar_workflow_descarga_youtube(
+                        vid_tarea,
+                        programar=True,
+                        chat_id=chat_destino,
+                        user_id=u_admin_id,
+                    )
+                    if disparado:
+                        cache_clean_esp = os.path.join(carp_med, f"yt_clean_{vid_tarea}.mp3")
+                        archivo_cloud = _descargar_desde_media_cache(
+                            vid_tarea,
+                            cache_clean_esp,
+                            max_reintentos=3,
+                            pausa_seg=5.0,
+                        )
+                        if archivo_cloud and os.path.exists(archivo_cloud) and os.path.getsize(archivo_cloud) >= 1000:
+                            archivo_descargado = archivo_cloud
+                            origen_descarga = "YOUTUBE_CLOUD"
+                        else:
+                            enviar_mensaje(
+                                chat_destino,
+                                f"☁️ **Servidor auxiliar activado para descargar el audio de YouTube.**\n\n"
+                                f"📌 **Título:** «{tit_found}»\n"
+                                f"📺 {url_yt}\n\n"
+                                f"⚠️ **Aún NO está en la cola.** Te avisaremos con ✅ en ~1–2 minutos apenas quede descargado y programado."
+                            )
+                            return
+
+        if not fid_respaldo and (not archivo_descargado or not os.path.exists(archivo_descargado) or os.path.getsize(archivo_descargado) < 1000):
             log_debug(f"❌ Falló descarga de audio para {vid_tarea} («{tit_found}»)")
+            teclado_reint = {
+                "inline_keyboard": [
+                    [{"text": "🔄 Reintentar Programar", "callback_data": f"yttarea_{vid_tarea}"}]
+                ]
+            }
             enviar_mensaje(
                 chat_destino,
-                f"⚠️ **No se pudo descargar el audio de YouTube en este momento.**\n\n"
+                f"⚠️ **No se pudo descargar el audio de YouTube en este momento.**\n"
+                f"❌ **NO quedó programado como audio adicional** (la lista de hoy no fue modificada).\n\n"
                 f"📌 **Título:** «{tit_found}»\n"
                 f"📺 {url_yt}\n\n"
-                f"💡 *Puedes enviar o compartir el archivo MP3 directamente al grupo para encolarlo.*"
+                f"💡 *Puedes presionar Reintentar o enviar el archivo MP3 directamente al grupo para encolarlo.*",
+                reply_markup=teclado_reint,
             )
             return
 
@@ -3654,7 +3819,7 @@ def procesar_programacion_yttarea(vid_tarea: str, u_admin_id: int | str = None, 
         else:
             ruta_mp3_hoy = os.path.join(carp_med, "meditacion_hoy.mp3")
 
-        if os.path.abspath(archivo_descargado) != os.path.abspath(ruta_mp3_hoy):
+        if archivo_descargado and os.path.exists(archivo_descargado) and os.path.abspath(archivo_descargado) != os.path.abspath(ruta_mp3_hoy):
             shutil.copy2(archivo_descargado, ruta_mp3_hoy)
 
         if es_mario:
@@ -3766,6 +3931,19 @@ def procesar_programacion_yttarea(vid_tarea: str, u_admin_id: int | str = None, 
             if ok_a:
                 msg_id_audio_final = m_id_a
                 info_cat["file_id"] = f_id_a
+                info_cat["msg_id_audio"] = m_id_a
+        elif fid_respaldo:
+            ok_a, m_id_a, f_id_a = enviar_audio(
+                chat_destino,
+                fid_respaldo,
+                caption=cap_audio,
+                title=tit_aud,
+                performer=perf_aud,
+                reply_markup=teclado_aud
+            )
+            if ok_a:
+                msg_id_audio_final = m_id_a
+                info_cat["file_id"] = f_id_a or fid_respaldo
                 info_cat["msg_id_audio"] = m_id_a
 
         # Actualizar cola_hoy.json y meta_hoy.json

@@ -398,29 +398,25 @@ def ejecutar_ciclo(args) -> bool:
     hay_cambios = bool(descargados_ok or eliminados or vids_hoy or hay_cambios_catalogo)
 
     if not args.no_push and mp3s_locales and (descargados_ok or eliminados or hay_cambios_catalogo):
-        if en_ventana_protegida_llamada():
-            print("\n⏸️ En ventana protegida de videollamada (7:15 PM - 8:15 PM Colombia).")
-            print("   Se posterga la sincronización de media-cache hasta después de las 8:15 PM.")
-        else:
-            print("\n☁️ Sincronizando audios limpios hacia rama dedicada origin/media-cache (sin disparar Render)...")
-            try:
-                from media_cache_sync import sincronizar_media_cache
-                res_mc = sincronizar_media_cache(
-                    archivos_mp3=mp3s_locales,
-                    conservar_remotos=False,
-                    max_cache=args.max_cache,
-                    push=True,
-                    git_bin=GIT_BIN,
-                )
-                if res_mc.get("ok"):
-                    if res_mc.get("pushed"):
-                        print(f"   ✅ media-cache actualizado con {res_mc.get('count')} audio(s) sin reiniciar Render.")
-                    else:
-                        print(f"   ℹ️ {res_mc.get('note', 'media-cache sin cambios.')}")
+        print("\n☁️ Sincronizando audios limpios hacia rama dedicada origin/media-cache (sin disparar Render)...")
+        try:
+            from media_cache_sync import sincronizar_media_cache
+            res_mc = sincronizar_media_cache(
+                archivos_mp3=mp3s_locales,
+                conservar_remotos=False,
+                max_cache=args.max_cache,
+                push=True,
+                git_bin=GIT_BIN,
+            )
+            if res_mc.get("ok"):
+                if res_mc.get("pushed"):
+                    print(f"   ✅ media-cache actualizado con {res_mc.get('count')} audio(s) sin reiniciar Render.")
                 else:
-                    print(f"   ⚠️ Error sincronizando media-cache: {res_mc.get('error')}")
-            except Exception as e_mc:
-                print(f"   ⚠️ Excepción sincronizando media-cache: {e_mc}")
+                    print(f"   ℹ️ {res_mc.get('note', 'media-cache sin cambios.')}")
+            else:
+                print(f"   ⚠️ Error sincronizando media-cache: {res_mc.get('error')}")
+        except Exception as e_mc:
+            print(f"   ⚠️ Excepción sincronizando media-cache: {e_mc}")
 
     if hay_cambios_catalogo and not args.no_push:
         print("\n🚀 Sincronizando catálogo JSON ligero con GitHub (origin/main [skip render])...")

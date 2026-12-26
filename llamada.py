@@ -1729,6 +1729,15 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
                         except Exception as e_cdn:
                             print(f"Nota descargando vid={vid_r} desde GitHub CDN ({rama_cdn}) en llamada:", e_cdn)
 
+                if not ruta_local_r and vid_r:
+                    try:
+                        from bot_comandos import descargar_audio_youtube_robusto as _dl_yt_sync
+                        r_yt, _ = await asyncio.to_thread(_dl_yt_sync, vid_r, inf_r.get("titulo", ""), None, False)
+                        if r_yt and os.path.exists(r_yt) and os.path.getsize(r_yt) > 5000:
+                            ruta_local_r = r_yt
+                    except Exception as e_yt_sync:
+                        print(f"Nota descargando vid={vid_r} directo desde YouTube en llamada:", e_yt_sync)
+
                 if not ruta_local_r and inf_r.get("numero") and inf_r.get("tipo") and not inf_r.get("es_mario"):
                     try:
                         r_drv = obtener_o_descargar_audio(inf_r["tipo"], int(inf_r["numero"]))
@@ -5659,6 +5668,65 @@ async def main() -> None:
                     hora_prog = f"{h:02d}:{m:02d}"
                     texto_busqueda = arg_q[:m_hora.start()].strip() + " " + arg_q[m_hora.end():].strip()
                     texto_busqueda = texto_busqueda.strip()
+
+                m_yt_enc = re.search(r"(?:youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})", texto_busqueda or arg_q, re.IGNORECASE)
+                if m_yt_enc:
+                    vid_enc = m_yt_enc.group(1)
+                    if not cola_reproduccion:
+                        pista_3am_enc = await asyncio.to_thread(obtener_pista_oficial_3am)
+                        if pista_3am_enc:
+                            cola_reproduccion.append(pista_3am_enc)
+                    if any(str((ex.get("info") or {}).get("video_id") or "").strip() == vid_enc for ex in cola_reproduccion):
+                        await resp_q(f"ℹ️ El video de YouTube `{vid_enc}` ya está en la cola de reproducción.")
+                        return
+                    await resp_q(f"⏳ Descargando audio de YouTube (`{vid_enc}`) para encolar...")
+                    try:
+                        from bot_comandos import descargar_audio_youtube_robusto as _dl_yt_enc
+                        from radar_youtube import obtener_info_oembed as _oe_enc, obtener_titulo_video as _ot_enc
+                        info_oe_enc = await asyncio.to_thread(_oe_enc, vid_enc)
+                        tit_enc = (info_oe_enc or {}).get("title", "").strip() or await asyncio.to_thread(_ot_enc, vid_enc) or f"Video {vid_enc}"
+                        autor_enc = (info_oe_enc or {}).get("author_name", "").strip()
+                        autor_url_enc = (info_oe_enc or {}).get("author_url", "").strip()
+                        r_yt_enc, origen_yt_enc = await asyncio.to_thread(_dl_yt_enc, vid_enc, tit_enc, None, False)
+                    except Exception as e_yt_enc:
+                        r_yt_enc, origen_yt_enc, tit_enc, autor_enc, autor_url_enc = None, "", f"Video {vid_enc}", "", ""
+                        print(f"Error descargando YouTube en /encolar ({vid_enc}):", e_yt_enc)
+                    if not r_yt_enc or not os.path.exists(r_yt_enc) or os.path.getsize(r_yt_enc) <= 5000:
+                        await resp_q(f"⚠️ No se pudo descargar el audio de YouTube para: https://www.youtube.com/watch?v={vid_enc}")
+                        return
+                    es_mario_enc = (
+                        any(k in autor_enc.upper() for k in ("MARIO", "CARRILLO"))
+                        or any(k in autor_url_enc.lower() for k in ("mariocarrillo", "@mariocarrillo"))
+                        or any(k in tit_enc.upper() for k in ("MARIO CARRILLO", "JESUS MARIO", "JESÚS MARIO"))
+                    )
+                    inf_enc = {
+                        "numero": "",
+                        "tipo": "MENSAJE" if es_mario_enc else "MEDITACION",
+                        "titulo": tit_enc,
+                        "maestro": "JESUS MARIO CARRILLO DURAN" if es_mario_enc else (autor_enc or "Alaniso"),
+                        "video_id": vid_enc,
+                        "url_youtube": f"https://www.youtube.com/watch?v={vid_enc}",
+                        "fuente": origen_yt_enc or "YOUTUBE",
+                        "es_mario": es_mario_enc,
+                        "es_adicional": True,
+                        "espera_post_meditacion_min": 30,
+                        "audio_path": os.path.abspath(r_yt_enc),
+                    }
+                    item_yt_enc = {
+                        "ruta": r_yt_enc,
+                        "info": inf_enc,
+                        "titulo": tit_enc,
+                        "hora_programada": hora_prog,
+                    }
+                    cola_reproduccion.append(item_yt_enc)
+                    guardar_cola_hoy(cola_reproduccion)
+                    asyncio.create_task(asyncio.to_thread(pre_generar_caratulas_cola, list(cola_reproduccion)))
+                    if MEJORA_AUDIO:
+                        asyncio.create_task(preparar_audio_eq(r_yt_enc))
+                    str_h_yt = f" ⏰ **Programado para:** {m_hora.group(0)}" if m_hora else ""
+                    await resp_q(f"▶️ **Audio de YouTube añadido a la cola (Pista #{len(cola_reproduccion)}):** «{tit_enc}»{str_h_yt}\n📋 Total en cola: **{len(cola_reproduccion)} pistas**.")
+                    await actualizar_panel_progreso(forzar=True)
+                    return
 
                 items_encontrados = identificar_todos_los_audios(texto_busqueda if texto_busqueda else arg_q)
                 if not items_encontrados:
