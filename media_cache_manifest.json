@@ -1,0 +1,31 @@
+{
+  "updated_at": "2026-12-26T01:36:12.153915+00:00",
+  "count": 6,
+  "files": [
+    {
+      "path": "data/meditaciones/yt_clean_I8VEuUw8RBA.mp3",
+      "bytes": 9686967,
+      "sha": "fb64908deacc67b941fb09d09affa400ce6617ad"
+    },
+    {
+      "path": "data/meditaciones/yt_clean_6FoM3TDxppg.mp3",
+      "sha": "89048019c1b7408963becb0739f8ad85b3aa027e"
+    },
+    {
+      "path": "data/meditaciones/yt_clean_FQkBmKVvxPI.mp3",
+      "sha": "4cca9c1a2f5aef0da4576ee60f03702f38c6c041"
+    },
+    {
+      "path": "data/meditaciones/yt_clean_W6_7eYWYEvY.mp3",
+      "sha": "996fee8d3d1c8ce885a340db14bcdc09b1866ecb"
+    },
+    {
+      "path": "data/meditaciones/yt_clean_lMYt5YdhFzY.mp3",
+      "sha": "67f361edbb6486ddf02d5bdf403cd50354eb4a8d"
+    },
+    {
+      "path": "data/meditaciones/yt_clean_uLUEmKM5rk8.mp3",
+      "sha": "756818158fbe05d93e4cb9c7b550e1c0554bc2fa"
+    }
+  ]
+}
