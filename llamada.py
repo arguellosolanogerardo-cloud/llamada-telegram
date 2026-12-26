@@ -1539,6 +1539,50 @@ def obtener_pista_meditacion_pareja_3am(ahora: datetime | None = None) -> dict |
     return None
 
 
+_PREFIJOS_PUBLICACION_IGNORADA = (
+    "📺", "🎬", "🎧", "📝", "📸",
+    "✅", "📢", "🕊️", "▶️", "🔍", "📋", "🧘✨", "🎙️", "ℹ️", "⚠️", "⛔", "[", "🔴", "⚪",
+)
+
+_MARCADORES_PUBLICACION_IGNORADA = (
+    "CAPTURADO DEL",
+    "MENSAJE ESPECIAL GUARDADO",
+    "TEXTO DEL CLIP",
+    "RADIO3",
+    "VOXORBITA",
+    "AUDIO MP3 ·",
+    "TRAMO:",
+    "DETECTADO POR:",
+    "CAPTURADO POR:",
+    "CANAL DE TV ALANISO",
+    "DESDE GOOGLE DRIVE",
+    "OBTENIDOS DESDE",
+    "BUSCANDO AUDIO",
+    "TAREA DEL DÍA",
+    "TAREA DEL DIA",
+    "LISTA DE REPRODUCCIÓN",
+    "PROGRAMADOS PARA REPRODUCIRSE",
+)
+
+
+def es_publicacion_o_clip_ignorado(texto: str, nombre_archivo: str = "") -> bool:
+    """Devuelve True si el texto o archivo corresponde a una publicación, captura/clip o mensaje automático."""
+    texto_raw = (texto or "").strip()
+    if texto_raw and any(texto_raw.startswith(p) for p in _PREFIJOS_PUBLICACION_IGNORADA):
+        return True
+    combinado_up = f"{texto_raw} {nombre_archivo or ''}".upper()
+    return any(k in combinado_up for k in _MARCADORES_PUBLICACION_IGNORADA)
+
+
+def _es_stream_ended_video(update) -> bool:
+    """Devuelve True si un evento StreamEnded corresponde exclusivamente al fin de la pista de video."""
+    st = getattr(update, "stream_type", None)
+    if st is None:
+        return False
+    nombre = str(getattr(st, "name", "") or "").upper()
+    return "VIDEO" in nombre or str(st).upper().endswith("VIDEO")
+
+
 async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list, hoy_str: str | None = None) -> list[dict]:
     """
     Sincroniza la cola de reproducción local (en GitHub Actions) con:
@@ -1765,11 +1809,19 @@ async def sincronizar_cola_con_render_y_grupo(client, entidad, cola_actual: list
                 if not (msg_g.audio or msg_g.voice or (msg_g.document and getattr(msg_g.document, "mime_type", "") and "audio" in msg_g.document.mime_type)):
                     continue
                 txt_g = (msg_g.raw_text or "").strip()
+                if es_publicacion_o_clip_ignorado(txt_g):
+                    continue
                 txt_g_up = txt_g.upper()
+                es_msg_oficial_bot = bool(BOT_ID and getattr(msg_g, "sender_id", None) == BOT_ID)
                 es_adicional_mario = (
-                    "MENSAJE DEL MAESTRO JESUS MARIO CARRILLO" in txt_g_up
-                    or "AUDIO ADICIONAL PREPARADO PARA SONAR" in txt_g_up
-                    or "ENCOLADO +30 MIN" in txt_g_up
+                    (
+                        "AUDIO ADICIONAL PREPARADO PARA SONAR" in txt_g_up
+                        or "ENCOLADO +30 MIN" in txt_g_up
+                    )
+                    or (
+                        es_msg_oficial_bot
+                        and "MENSAJE DEL MAESTRO JESUS MARIO CARRILLO" in txt_g_up
+                    )
                 )
                 if not es_adicional_mario:
                     continue
@@ -2904,6 +2956,7 @@ async def main() -> None:
             "cambiando": False,  # True mientras se cambia de stream (evita falso "StreamEnded")
         }
         lock_eq = asyncio.Lock()
+        lock_fin_pista = asyncio.Lock()
         DURACION_GONG_SEG = obtener_duracion_segundos(obtener_sonido_campana_inicio())  # duración real del audio de inicio (s)
         volumen_actual = 200
         dur_pista_actual = 0.0
@@ -2937,14 +2990,64 @@ async def main() -> None:
             ring_buffer_vivo = None
 
         URL_RENDER_VIRAL = os.environ.get("URL_RENDER_BOT", "https://bot-meditaciones.onrender.com").rstrip("/")
+        _jobs_captura_procesados: set[str] = set()
+        _jobs_captura_orden: list[str] = []
+        _jobs_captura_ack_pendientes: set[str] = set()
+        ultimo_audio_clip_ref: dict = {"ruta": None, "caratula": None, "duracion": 0.0, "info": {}}
+
+        def _editar_aviso_captura(chat_dst, msg_id, texto: str) -> None:
+            if not BOT_TOKEN or not chat_dst or not msg_id:
+                return
+            try:
+                url_ed = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
+                payload_ed = json.dumps({
+                    "chat_id": str(chat_dst),
+                    "message_id": int(msg_id),
+                    "text": texto,
+                    "parse_mode": "Markdown",
+                    "disable_web_page_preview": True,
+                }).encode("utf-8")
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        url_ed,
+                        data=payload_ed,
+                        headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
+                    ),
+                    timeout=12,
+                ).close()
+            except Exception as e_ed:
+                print("Nota editando aviso captura:", e_ed)
+
+        def _borrar_aviso_captura(chat_dst, msg_id) -> None:
+            if not BOT_TOKEN or not chat_dst or not msg_id:
+                return
+            try:
+                url_del = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage"
+                payload_del = json.dumps({
+                    "chat_id": str(chat_dst),
+                    "message_id": int(msg_id),
+                }).encode("utf-8")
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        url_del,
+                        data=payload_del,
+                        headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
+                    ),
+                    timeout=10,
+                ).close()
+            except Exception:
+                pass
 
         def procesar_solicitud_captura_sync(job: dict) -> None:
             modo_j = str(job.get("modo", "reproduccion")).strip().lower()
             uid_j = int(job.get("user_id", 0) or 0)
             uname_j = str(job.get("user_name") or "Participante").strip()
+            status_msg_id = job.get("status_msg_id")
+            chat_dst = job.get("chat_id") or CHAT_ID
             es_adm_j = bool(job.get("es_admin")) or (uid_j in admin_ids)
             if modo_j == "vivo" and not es_adm_j:
                 print(f"Captura vivo rechazada para uid={uid_j} (no admin)")
+                _editar_aviso_captura(chat_dst, status_msg_id, "🔒 Solo administradores pueden capturar micrófonos en vivo.")
                 return
 
             ventana_j = float(job.get("ventana_seg", 120.0) or 120.0)
@@ -2965,33 +3068,61 @@ async def main() -> None:
             titulo_j = titulo_custom or str(info_obj.get("titulo") or (pista_obj or {}).get("titulo") or "Sesión en Sala").strip()
             maestro_j = str(info_obj.get("maestro") or "").strip()
 
+            def _notificar_fallo_captura(msg_err: str) -> None:
+                if status_msg_id:
+                    _editar_aviso_captura(chat_dst, status_msg_id, msg_err)
+                else:
+                    try:
+                        avisar_con_bot(msg_err)
+                    except Exception:
+                        pass
+
             try:
-                if modo_j == "reproduccion" and ruta_activa_audio and os.path.exists(ruta_activa_audio):
+                # Respaldos anti-silencio si la pista terminó justo antes de recibir el job
+                ruta_src_rep = ruta_activa_audio if (ruta_activa_audio and os.path.exists(ruta_activa_audio)) else None
+                dur_src_rep = dur_pista_actual
+                car_src_rep = (
+                    ruta_caratula_base
+                    if (ruta_caratula_base and os.path.exists(ruta_caratula_base))
+                    else (ruta_caratula_actual if (ruta_caratula_actual and os.path.exists(ruta_caratula_actual)) else None)
+                )
+                if modo_j == "reproduccion" and not ruta_src_rep:
+                    r_fb = ultimo_audio_clip_ref.get("ruta")
+                    if r_fb and os.path.exists(r_fb):
+                        ruta_src_rep = r_fb
+                        dur_src_rep = float(ultimo_audio_clip_ref.get("duracion") or dur_src_rep or 0.0)
+                        car_fb = ultimo_audio_clip_ref.get("caratula")
+                        if car_fb and os.path.exists(car_fb):
+                            car_src_rep = car_fb
+                        inf_fb = ultimo_audio_clip_ref.get("info") or {}
+                        if not titulo_custom and inf_fb.get("titulo"):
+                            titulo_j = str(inf_fb.get("titulo")).strip()
+                        if not maestro_j and inf_fb.get("maestro"):
+                            maestro_j = str(inf_fb.get("maestro")).strip()
+                    elif ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:
+                        modo_j = "vivo"
+
+                if modo_j == "reproduccion" and ruta_src_rep:
                     t_ini_job = job.get("t_inicio")
                     t_fin_job = job.get("t_fin")
                     t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
                     if t_ini_job is not None and t_fin_job is not None and float(t_fin_job) > float(t_ini_job):
                         t_ini = max(0.0, float(t_ini_job))
                         t_fin = float(t_fin_job)
-                        if dur_pista_actual > 0:
-                            t_fin = min(dur_pista_actual, t_fin)
+                        if dur_src_rep > 0:
+                            t_fin = min(dur_src_rep, t_fin)
                         if t_fin - t_ini > 300.0:
                             t_ini = t_fin - 300.0
                         if t_fin - t_ini < 1.0:
-                            t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
+                            t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_src_rep)
                     elif pre_seg_job is not None or post_seg_job is not None:
                         pre_s = float(pre_seg_job if pre_seg_job is not None else 120.0)
                         post_s = float(post_seg_job if post_seg_job is not None else 60.0)
-                        t_ini, t_fin = calcular_ventana_menos2_mas1(t_ref, pre_s, post_s, dur_pista_actual)
+                        t_ini, t_fin = calcular_ventana_menos2_mas1(t_ref, pre_s, post_s, dur_src_rep)
                     else:
-                        t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_pista_actual)
-                    ruta_src_audio = ruta_activa_audio
-                    if ruta_caratula_base and os.path.exists(ruta_caratula_base):
-                        ruta_src_video = ruta_caratula_base
-                    elif ruta_caratula_actual and os.path.exists(ruta_caratula_actual):
-                        ruta_src_video = ruta_caratula_actual
-                    else:
-                        ruta_src_video = None
+                        t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_src_rep)
+                    ruta_src_audio = ruta_src_rep
+                    ruta_src_video = car_src_rep
                 elif modo_j == "vivo" and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:
                     espera_post = min(60.0, max(0.0, float(post_seg_job or 0.0)))
                     if espera_post > 0.0:
@@ -3006,13 +3137,17 @@ async def main() -> None:
                     ruta_wav_tmp = os.path.join(carp_tmp, f"vivo_{ts_id}.wav")
                     dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=seg_exportar)
                     if dur_exp <= 1.0:
+                        _notificar_fallo_captura("⚠️ No hay suficiente audio grabado en el búfer en vivo para recortar este clip.")
                         return
+                    if status_msg_id:
+                        _editar_aviso_captura(chat_dst, status_msg_id, "🎬 Audio en vivo capturado. Transcribiendo y generando video karaoke + MP3...")
                     t_ini, t_fin = 0.0, dur_exp
                     titulo_j = titulo_custom or "Momento en Vivo (Micrófono de Sala)"
                     maestro_j = "Participación en Directo"
                     ruta_src_audio = ruta_wav_tmp
                     ruta_src_video = None
                 else:
+                    _notificar_fallo_captura("⚠️ No hay audio activo ni búfer en vivo suficiente para recortar este clip.")
                     return
 
                 dur_clip_int = max(1, int(round(t_fin - t_ini)))
@@ -3050,6 +3185,20 @@ async def main() -> None:
                 )
                 if not clip_gen:
                     print(f"⚠️ No se pudo generar el clip MP4 para {titulo_j} ({t_ini:.1f}s→{t_fin:.1f}s).")
+                    if not img_gen:
+                        try:
+                            img_gen = generar_captura_momento(
+                                ruta_salida=ruta_jpg,
+                                titulo=titulo_j,
+                                maestro=maestro_j,
+                                t_inicio=t_ini,
+                                t_fin=t_fin,
+                                capturado_por=uname_j,
+                                ruta_video=ruta_src_video,
+                                modo=modo_j,
+                            )
+                        except Exception as e_img_fb:
+                            print("Nota generando imagen fallback de captura:", e_img_fb)
 
                 rango_str = f"{formatear_mm_ss(t_ini)} → {formatear_mm_ss(t_fin)}"
                 caption = (
@@ -3155,6 +3304,11 @@ async def main() -> None:
                                 ).close()
                             except Exception as e_tr_plain:
                                 print("Nota enviando transcripción texto plano:", e_tr_plain)
+
+                    if vid_msg_id or aud_msg_id:
+                        _borrar_aviso_captura(chat_dst, status_msg_id)
+                    else:
+                        _notificar_fallo_captura("⚠️ No se pudo entregar el clip MP4 ni el audio MP3 a Telegram. Reintenta en unos momentos.")
                 if clip_gen:
                     try:
                         jid = urllib.parse.quote(str(job.get("id") or ""))
@@ -3172,6 +3326,7 @@ async def main() -> None:
                         print("Nota subiendo clip MP4 a Render:", e_up)
             except Exception as e_proc_cap:
                 print("Nota procesando captura viral:", e_proc_cap)
+                _notificar_fallo_captura(f"⚠️ Error generando el clip: {e_proc_cap}")
             finally:
                 for tmp_f in (ruta_wav_tmp, ruta_jpg, ruta_mp4, ruta_mp3, ruta_ass_tmp):
                     if tmp_f and os.path.exists(tmp_f):
@@ -3192,6 +3347,15 @@ async def main() -> None:
                     pista_obj = cola_reproduccion[indice_pista_actual] if (0 <= indice_pista_actual < len(cola_reproduccion)) else {}
                     info_obj = (pista_obj or {}).get("info") or {}
                     es_repro = bool(reproduciendo_meditacion and ruta_activa_audio and os.path.exists(ruta_activa_audio))
+                    if es_repro:
+                        ultimo_audio_clip_ref["ruta"] = ruta_activa_audio
+                        ultimo_audio_clip_ref["caratula"] = (
+                            ruta_caratula_base
+                            if (ruta_caratula_base and os.path.exists(ruta_caratula_base))
+                            else ruta_caratula_actual
+                        )
+                        ultimo_audio_clip_ref["duracion"] = float(dur_pista_actual or 0.0)
+                        ultimo_audio_clip_ref["info"] = dict(info_obj or {})
                     if es_repro and ruta_activa_audio != ultimo_audio_subido:
                         ultimo_audio_subido = ruta_activa_audio
                         ruta_subir_preview = ruta_activa_audio
@@ -3239,6 +3403,7 @@ async def main() -> None:
                                     pass
                             asyncio.create_task(asyncio.to_thread(_subir_vivo_bg))
 
+                    ack_enviados = list(_jobs_captura_ack_pendientes)
                     payload_sync = {
                         "activo": True if (es_repro or (ring_buffer_vivo and ring_buffer_vivo.duration_seconds() >= 2.0)) else False,
                         "modo": "reproduccion" if es_repro else "vivo",
@@ -3250,7 +3415,22 @@ async def main() -> None:
                         "duracion_seg": round(dur_pista_actual, 2) if es_repro else 180.0,
                         "en_pausa": bool(eq_estado.get("t_pausa") is not None),
                         "incluir_capturas_pendientes": True,
+                        "ack_job_ids": ack_enviados,
                     }
+
+                    def _enviar_ack_rapido(ids_ack: list[str]):
+                        if not ids_ack:
+                            return
+                        try:
+                            req_ack = urllib.request.Request(
+                                f"{URL_RENDER_VIRAL}/api/ack_capturas",
+                                data=json.dumps({"ack_job_ids": ids_ack}).encode("utf-8"),
+                                headers={"Content-Type": "application/json", "User-Agent": "TobySalaSync/1.0"},
+                                method="POST",
+                            )
+                            urllib.request.urlopen(req_ack, timeout=10).close()
+                        except Exception:
+                            pass
 
                     def _sync_y_poll():
                         nonlocal backoff_429_until
@@ -3264,8 +3444,10 @@ async def main() -> None:
                                 headers=hdrs,
                                 method="POST",
                             )
-                            with urllib.request.urlopen(req_p, timeout=8) as resp_p:
+                            with urllib.request.urlopen(req_p, timeout=20) as resp_p:
                                 data_p = json.loads(resp_p.read().decode("utf-8"))
+                            for aid in ack_enviados:
+                                _jobs_captura_ack_pendientes.discard(aid)
                             if isinstance(data_p, dict) and "jobs" in data_p:
                                 return data_p.get("jobs") or []
                         except Exception as e_sp:
@@ -3275,22 +3457,40 @@ async def main() -> None:
                                 return []
 
                         try:
+                            qs_ack = f"?ack={urllib.parse.quote(','.join(ack_enviados))}" if ack_enviados else ""
                             req_g = urllib.request.Request(
-                                f"{URL_RENDER_VIRAL}/api/capturas_pendientes",
+                                f"{URL_RENDER_VIRAL}/api/capturas_pendientes{qs_ack}",
                                 headers={"User-Agent": "TobySalaSync/1.0"},
                                 method="GET",
                             )
-                            with urllib.request.urlopen(req_g, timeout=8) as resp:
-                                return json.loads(resp.read().decode("utf-8")).get("jobs", [])
+                            with urllib.request.urlopen(req_g, timeout=20) as resp:
+                                data_g = json.loads(resp.read().decode("utf-8"))
+                            for aid in ack_enviados:
+                                _jobs_captura_ack_pendientes.discard(aid)
+                            return data_g.get("jobs", [])
                         except Exception as e_gp:
                             if "429" in str(e_gp):
                                 backoff_429_until = time.time() + 8.0
                             return []
 
                     jobs = await asyncio.to_thread(_sync_y_poll)
+                    nuevos_acks = []
                     for jb in jobs or []:
-                        print(f"🎬 Procesando captura recibida: {jb.get('id')} ({jb.get('modo')})")
+                        jid = str(jb.get("id") or "").strip()
+                        if jid:
+                            _jobs_captura_ack_pendientes.add(jid)
+                            nuevos_acks.append(jid)
+                            if jid in _jobs_captura_procesados:
+                                continue
+                            _jobs_captura_procesados.add(jid)
+                            _jobs_captura_orden.append(jid)
+                            while len(_jobs_captura_orden) > 200:
+                                viejo_id = _jobs_captura_orden.pop(0)
+                                _jobs_captura_procesados.discard(viejo_id)
+                        print(f"🎬 Procesando captura recibida: {jid or '(sin id)'} ({jb.get('modo')})")
                         asyncio.create_task(asyncio.to_thread(procesar_solicitud_captura_sync, jb))
+                    if nuevos_acks:
+                        asyncio.create_task(asyncio.to_thread(_enviar_ack_rapido, nuevos_acks))
                 except Exception:
                     pass
 
@@ -3599,88 +3799,92 @@ async def main() -> None:
             print(f"⏱️ Watchdog armado para pista {p_idx + 1}: dur={dur_s:.1f}s, espera={espera:.1f}s.")
             await asyncio.sleep(espera)
             nonlocal reproduciendo_meditacion, indice_pista_actual, token_reproduccion, tarea_panel_progreso, msg_panel_meditacion_id, tarea_espera_post_meditacion
-            if reproduciendo_meditacion and indice_pista_actual == p_idx and mi_token == token_reproduccion:
-                print(f"⏰ Watchdog: Tiempo cumplido para pista {p_idx + 1} ({dur_s:.1f}s). Finalizando automáticamente...")
-                pistas_completadas.add(p_idx)
-                if cola_reproduccion and p_idx < len(cola_reproduccion):
-                    cola_reproduccion[p_idx]["finalizado"] = True
-                    cola_reproduccion[p_idx]["completado"] = True
-                    guardar_cola_hoy(cola_reproduccion)
-                if tarea_panel_progreso and not tarea_panel_progreso.done():
-                    tarea_panel_progreso.cancel()
-                if msg_panel_meditacion_id:
-                    try:
-                        t_tot_str = formatear_tiempo_mm_ss(dur_s)
-                        inf_wd = (cola_reproduccion[p_idx].get("info") if (cola_reproduccion and p_idx < len(cola_reproduccion)) else (info_catalogo_hoy or {})) or {}
-                        num_wd = inf_wd.get("numero", "")
-                        tit_wd = inf_wd.get("titulo", "")
-                        tipo_wd = str(inf_wd.get("tipo", "MEDITACION")).strip().upper()
-                        if not tipo_wd or tipo_wd == "MEDITACION":
-                            if "MENSAJE" in str(tit_wd).upper():
-                                tipo_wd = "MENSAJE"
-                        es_msg_wd = "MENSAJE" in tipo_wd
-                        lbl_item = "MENSAJE" if es_msg_wd else "MEDITACIÓN"
-                        lbl_concluido = "CONCLUIDO" if es_msg_wd else "CONCLUIDA"
-                        icono_item = "📜" if es_msg_wd else "🧘"
-                        cabecera_fin = f"{icono_item} **{lbl_item} #{num_wd} {lbl_concluido}**" if num_wd else f"{icono_item} **{lbl_item} {lbl_concluido}**"
-                        txt_fin = (
-                            f"{cabecera_fin}\n\n"
-                            f"⏱️ **Duración:** {t_tot_str}\n"
-                            f"🔓 **Micrófonos restablecidos.** ¡Gracias por su práctica y presencia!"
-                        )
-                        await editar_mensaje_bot(msg_panel_meditacion_id, txt_fin, reply_markup={"inline_keyboard": []})
-                    except Exception:
-                        pass
-                    msg_panel_meditacion_id = None
+            async with lock_fin_pista:
+                if reproduciendo_meditacion and indice_pista_actual == p_idx and mi_token == token_reproduccion and p_idx not in pistas_completadas and not eq_estado["cambiando"]:
+                    print(f"⏰ Watchdog: Tiempo cumplido para pista {p_idx + 1} ({dur_s:.1f}s). Finalizando automáticamente...")
+                    pistas_completadas.add(p_idx)
+                    eq_estado["cambiando"] = True
+                    if cola_reproduccion and p_idx < len(cola_reproduccion):
+                        cola_reproduccion[p_idx]["finalizado"] = True
+                        cola_reproduccion[p_idx]["completado"] = True
+                        guardar_cola_hoy(cola_reproduccion)
+                    if tarea_panel_progreso and not tarea_panel_progreso.done():
+                        tarea_panel_progreso.cancel()
+                    if msg_panel_meditacion_id:
+                        try:
+                            t_tot_str = formatear_tiempo_mm_ss(dur_s)
+                            inf_wd = (cola_reproduccion[p_idx].get("info") if (cola_reproduccion and p_idx < len(cola_reproduccion)) else (info_catalogo_hoy or {})) or {}
+                            num_wd = inf_wd.get("numero", "")
+                            tit_wd = inf_wd.get("titulo", "")
+                            tipo_wd = str(inf_wd.get("tipo", "MEDITACION")).strip().upper()
+                            if not tipo_wd or tipo_wd == "MEDITACION":
+                                if "MENSAJE" in str(tit_wd).upper():
+                                    tipo_wd = "MENSAJE"
+                            es_msg_wd = "MENSAJE" in tipo_wd
+                            lbl_item = "MENSAJE" if es_msg_wd else "MEDITACIÓN"
+                            lbl_concluido = "CONCLUIDO" if es_msg_wd else "CONCLUIDA"
+                            icono_item = "📜" if es_msg_wd else "🧘"
+                            cabecera_fin = f"{icono_item} **{lbl_item} #{num_wd} {lbl_concluido}**" if num_wd else f"{icono_item} **{lbl_item} {lbl_concluido}**"
+                            txt_fin = (
+                                f"{cabecera_fin}\n\n"
+                                f"⏱️ **Duración:** {t_tot_str}\n"
+                                f"🔓 **Micrófonos restablecidos.** ¡Gracias por su práctica y presencia!"
+                            )
+                            await editar_mensaje_bot(msg_panel_meditacion_id, txt_fin, reply_markup={"inline_keyboard": []})
+                        except Exception:
+                            pass
+                        msg_panel_meditacion_id = None
 
-                # Sincronizar cola por si se agregó un audio adicional durante la reproducción
-                await sincronizar_cola_con_render_y_grupo(client, entidad, cola_reproduccion)
+                    # Sincronizar cola por si se agregó un audio adicional durante la reproducción
+                    await sincronizar_cola_con_render_y_grupo(client, entidad, cola_reproduccion)
 
-                if p_idx + 1 < len(cola_reproduccion):
-                    sig_idx = p_idx + 1
-                    indice_pista_actual = sig_idx  # Avanzar puntero inmediatamente a la siguiente pista
-                    siguiente_item = cola_reproduccion[sig_idx]
-                    inf_sig = siguiente_item.get("info")
-                    tit_sig_raw = siguiente_item.get('titulo', 'Audio')
-                    ico_sig = "📜" if (inf_sig and "MENSAJE" in str(inf_sig.get("tipo", "")).upper()) or ("MENSAJE" in str(tit_sig_raw).upper()) else "🧘"
-                    txt_sig = formatear_info_audio(inf_sig) if inf_sig else f"{ico_sig} **Audio #{sig_idx + 1}:** {tit_sig_raw}"
-                    espera_min = int((inf_sig or {}).get("espera_post_meditacion_min", 30 if p_idx == 0 else 0))
-                    if espera_min > 0:
+                    if p_idx + 1 < len(cola_reproduccion):
+                        sig_idx = p_idx + 1
+                        indice_pista_actual = sig_idx  # Avanzar puntero inmediatamente a la siguiente pista
+                        siguiente_item = cola_reproduccion[sig_idx]
+                        inf_sig = siguiente_item.get("info")
+                        tit_sig_raw = siguiente_item.get('titulo', 'Audio')
+                        ico_sig = "📜" if (inf_sig and "MENSAJE" in str(inf_sig.get("tipo", "")).upper()) or ("MENSAJE" in str(tit_sig_raw).upper()) else "🧘"
+                        txt_sig = formatear_info_audio(inf_sig) if inf_sig else f"{ico_sig} **Audio #{sig_idx + 1}:** {tit_sig_raw}"
+                        espera_min = int((inf_sig or {}).get("espera_post_meditacion_min", 30 if p_idx == 0 else 0))
+                        if espera_min > 0:
+                            reproduciendo_meditacion = False
+                            eq_estado["cambiando"] = False
+                            await desbloquear_todos_los_participantes()
+                            await _emitir_anuncio_cierre_tts(p_idx)
+                            await reanudar_grabacion_automatica("watchdog_espera_entre_pistas")
+                            avisar_con_bot(
+                                f"🧘 **Primera reproducción finalizada.** Los micrófonos han sido restablecidos.\n\n"
+                                f"⏳ **En {espera_min} minutos se reproducirá automáticamente el siguiente audio encolado:**\n{txt_sig}",
+                                es_efimero=False
+                            )
+                            print(f"⏳ Esperando {espera_min} minutos antes de reproducir pista {sig_idx + 1}...")
+                            cancelar_espera_post_meditacion()
+                            async def _esperar_wd_sig(idx_target, mins):
+                                nonlocal tarea_espera_post_meditacion
+                                try:
+                                    await asyncio.sleep(mins * 60)
+                                    tarea_espera_post_meditacion = None
+                                    if not reproduciendo_meditacion and idx_target not in pistas_completadas:
+                                        print(f"⏰ Espera de {mins} min concluida (watchdog): iniciando automáticamente Pista #{idx_target + 1}...")
+                                        await reproducir_meditacion(idx_target)
+                                except asyncio.CancelledError:
+                                    print(f"⏹️ Espera post-meditación (watchdog) de {mins} min cancelada por comando manual.")
+                            tarea_espera_post_meditacion = asyncio.create_task(_esperar_wd_sig(sig_idx, espera_min))
+                        else:
+                            avisar_con_bot(
+                                f"🔔 **Pista {p_idx + 1} finalizada.**\n\n▶️ **Continuando con la pista {sig_idx + 1} de {len(cola_reproduccion)}:**\n{txt_sig}\n\n{ico_sig} Por favor continúen en silencio...",
+                                es_efimero=True
+                            )
+                            await reproducir_meditacion(sig_idx)
+                    else:
                         reproduciendo_meditacion = False
+                        eq_estado["cambiando"] = False
+                        print("Watchdog: Sesión de meditación/mensaje concluida exitosamente.")
                         await desbloquear_todos_los_participantes()
                         await _emitir_anuncio_cierre_tts(p_idx)
-                        await reanudar_grabacion_automatica("watchdog_espera_entre_pistas")
-                        avisar_con_bot(
-                            f"🧘 **Primera reproducción finalizada.** Los micrófonos han sido restablecidos.\n\n"
-                            f"⏳ **En {espera_min} minutos se reproducirá automáticamente el siguiente audio encolado:**\n{txt_sig}",
-                            es_efimero=False
-                        )
-                        print(f"⏳ Esperando {espera_min} minutos antes de reproducir pista {sig_idx + 1}...")
-                        cancelar_espera_post_meditacion()
-                        async def _esperar_wd_sig(idx_target, mins):
-                            nonlocal tarea_espera_post_meditacion
-                            try:
-                                await asyncio.sleep(mins * 60)
-                                tarea_espera_post_meditacion = None
-                                if not reproduciendo_meditacion and idx_target not in pistas_completadas:
-                                    print(f"⏰ Espera de {mins} min concluida (watchdog): iniciando automáticamente Pista #{idx_target + 1}...")
-                                    await reproducir_meditacion(idx_target)
-                            except asyncio.CancelledError:
-                                print(f"⏹️ Espera post-meditación (watchdog) de {mins} min cancelada por comando manual.")
-                        tarea_espera_post_meditacion = asyncio.create_task(_esperar_wd_sig(sig_idx, espera_min))
-                    else:
-                        avisar_con_bot(
-                            f"🔔 **Pista {p_idx + 1} finalizada.**\n\n▶️ **Continuando con la pista {sig_idx + 1} de {len(cola_reproduccion)}:**\n{txt_sig}\n\n{ico_sig} Por favor continúen en silencio...",
-                            es_efimero=True
-                        )
-                        await reproducir_meditacion(sig_idx)
-                else:
-                    reproduciendo_meditacion = False
-                    print("Watchdog: Sesión de meditación/mensaje concluida exitosamente.")
-                    await desbloquear_todos_los_participantes()
-                    await _emitir_anuncio_cierre_tts(p_idx)
-                    avisar_con_bot("🧘 **Sesión finalizada:** Los micrófonos han sido restablecidos. ¡Esperamos que hayan tenido una gran sesión!", es_efimero=False)
-                    await reanudar_grabacion_automatica("watchdog_fin_sesion")
+                        avisar_con_bot("🧘 **Sesión finalizada:** Los micrófonos han sido restablecidos. ¡Esperamos que hayan tenido una gran sesión!", es_efimero=False)
+                        await reanudar_grabacion_automatica("watchdog_fin_sesion")
 
 
         async def saltar_a_posicion(nueva_pos: float) -> bool:
@@ -4045,6 +4249,8 @@ async def main() -> None:
                     dur_est_pre = obtener_duracion_segundos(ruta_pista)
                     if dur_est_pre <= 0:
                         dur_est_pre = 1800.0
+                    else:
+                        dur_est_pre += DURACION_GONG_SEG + 12.0
                     vid_med_pre = inf_pista_pre.get("video_id") or ""
                     tarea_caratula_pista = asyncio.create_task(
                         asyncio.to_thread(
@@ -4743,10 +4949,17 @@ async def main() -> None:
                 @tgcalls.on_update()
                 async def manejar_fin_stream(client_call, update):
                     if isinstance(update, StreamEnded):
+                        if _es_stream_ended_video(update):
+                            return
                         nonlocal reproduciendo_meditacion, indice_pista_actual, tarea_panel_progreso, msg_panel_meditacion_id, tarea_espera_post_meditacion
-                        if reproduciendo_meditacion and not eq_estado["cambiando"]:
+                        async with lock_fin_pista:
+                            if not (reproduciendo_meditacion and not eq_estado["cambiando"]):
+                                return
                             p_fin = indice_pista_actual
+                            if p_fin in pistas_completadas:
+                                return
                             pistas_completadas.add(p_fin)
+                            eq_estado["cambiando"] = True
                             # Sincronizar con Render y el grupo antes de decidir si hay siguiente pista
                             try:
                                 await sincronizar_cola_con_render_y_grupo(client, entidad, cola_reproduccion)
@@ -4766,6 +4979,7 @@ async def main() -> None:
                                 espera_min = int((inf_sig or {}).get("espera_post_meditacion_min", 30 if p_fin == 0 else 0))
                                 if espera_min > 0:
                                     reproduciendo_meditacion = False
+                                    eq_estado["cambiando"] = False
                                     try:
                                         await cerrar_pantalla_emision_video()
                                     except Exception as e_cpv:
@@ -4815,6 +5029,7 @@ async def main() -> None:
                                     if not ok_sig:
                                         print("Error reproduciendo siguiente pista, finalizando sesión de meditación.")
                                         reproduciendo_meditacion = False
+                                        eq_estado["cambiando"] = False
                                         try:
                                             await cerrar_pantalla_emision_video()
                                         except Exception:
@@ -4826,6 +5041,7 @@ async def main() -> None:
                                         await reanudar_grabacion_automatica("stream_ended_error_siguiente")
                             else:
                                 reproduciendo_meditacion = False
+                                eq_estado["cambiando"] = False
                                 try:
                                     await cerrar_pantalla_emision_video()
                                 except Exception as e_cpv_fin:
@@ -5790,147 +6006,101 @@ async def main() -> None:
             if mensajes_chat_recientes >= 6 and (cola_turnos or oradores_activos):
                 await actualizar_mensaje_turnos(forzar_al_fondo=True)
 
-        # Escuchar si un admin sube la meditación de tarea en vivo o la anuncia
+        # Escuchar únicamente audios adicionales oficiales publicados directamente por BOT_ID.
+        # Prohibido auto-encolar publicaciones normales, reenvíos o respuestas a audios en el grupo:
+        # los administradores deben usar /encolar, /agregar o /yttarea de forma explícita.
         @client.on(events.NewMessage(chats=entidad))
         async def detectar_nueva_meditacion(event):
             nonlocal ruta_meditacion, info_catalogo_hoy, cola_reproduccion, indice_pista_actual
             if event.out:
                 return
 
-            sender = await event.get_sender()
             sender_id = event.sender_id
             texto_raw = (event.raw_text or "").strip()
             texto = texto_raw.upper()
 
+            if not (BOT_ID and sender_id == BOT_ID):
+                return
+            if es_publicacion_o_clip_ignorado(texto_raw):
+                return
+
             es_audio_adicional_bot = (
-                BOT_ID and sender_id == BOT_ID and (
-                    "MENSAJE DEL MAESTRO JESUS MARIO CARRILLO" in texto
-                    or "AUDIO ADICIONAL PREPARADO PARA SONAR" in texto
-                )
+                "AUDIO ADICIONAL PREPARADO PARA SONAR" in texto
+                or "ENCOLADO +30 MIN" in texto
             )
-            if sender_id == me.id or (BOT_ID and sender_id == BOT_ID and not es_audio_adicional_bot):
-                return
-            if not es_audio_adicional_bot and not await es_admin_seguro(event, sender):
+            if not es_audio_adicional_bot:
                 return
 
-            # Ignorar mensajes automáticos de bot o sistema para prevenir bucles
-            if not es_audio_adicional_bot and any(texto_raw.startswith(p) for p in ("✅", "📢", "🕊️", "▶️", "🔍", "📋", "🧘✨", "🎙️", "ℹ️", "⚠️", "⛔", "[", "🔴", "⚪")):
+            target_msg = event.message
+            es_audio = False
+            nombre_archivo = ""
+            if target_msg.audio or target_msg.voice:
+                es_audio = True
+                nombre_archivo = getattr(target_msg.audio, "file_name", "") or getattr(target_msg.voice, "file_name", "") or ""
+            elif target_msg.document and (
+                (target_msg.document.mime_type and "audio" in target_msg.document.mime_type)
+                or any(getattr(a, "file_name", "").lower().endswith((".mp3", ".m4a", ".ogg", ".wav")) for a in getattr(target_msg.document, "attributes", []))
+            ):
+                es_audio = True
+                for a in getattr(target_msg.document, "attributes", []):
+                    if getattr(a, "file_name", ""):
+                        nombre_archivo = getattr(a, "file_name", "")
+
+            if not es_audio or es_publicacion_o_clip_ignorado(texto_raw, nombre_archivo):
                 return
-            if not es_audio_adicional_bot and any(k in texto for k in [
-                "DESDE GOOGLE DRIVE", "OBTENIDOS DESDE", "BUSCANDO AUDIO",
-                "TAREA DEL DÍA", "TAREA DEL DIA", "LISTA DE REPRODUCCIÓN",
-                "PROGRAMADOS PARA REPRODUCIRSE"
-            ]):
+
+            os.makedirs(CARPETA_MEDITACIONES, exist_ok=True)
+            info_cat = identificar_audio_catalogo(texto_raw, nombre_archivo)
+            if not info_cat and ("MARIO CARRILLO" in texto or "MARIO CARRILLO" in nombre_archivo.upper()):
+                m_tit = re.search(r"«([^»]+)»", texto_raw)
+                tit_m = m_tit.group(1).strip() if m_tit else nombre_archivo.replace(".mp3", "")
+                info_cat = {
+                    "numero": "",
+                    "tipo": "MENSAJE",
+                    "titulo": tit_m,
+                    "maestro": "JESUS MARIO CARRILLO DURAN",
+                    "es_mario": True,
+                    "es_adicional": True,
+                    "espera_post_meditacion_min": 30
+                }
+
+            if not cola_reproduccion:
+                pista_3am_ini = await asyncio.to_thread(obtener_pista_oficial_3am)
+                if pista_3am_ini:
+                    cola_reproduccion.append(pista_3am_ini)
+            tit_cand = (info_cat or {}).get("titulo") or nombre_archivo or f"Audio #{len(cola_reproduccion) + 1}"
+            if any(
+                it.get("msg_id_origen") == target_msg.id
+                or (tit_cand and str(it.get("titulo", "")).strip().lower() == tit_cand.strip().lower())
+                for it in cola_reproduccion
+            ):
                 return
+            idx_nuevo = len(cola_reproduccion) + 1
+            nombre_f = f"meditacion_hoy_{idx_nuevo}_{target_msg.id}.mp3"
+            ruta = os.path.join(CARPETA_MEDITACIONES, nombre_f)
+            await client.download_media(target_msg, file=ruta)
 
-            if any(k in texto for k in ["MEDITACION", "MEDITACIÓN", "TAREA", "MENSAJE"]):
-                target_msg = event.message
-                es_audio = False
-                nombre_archivo = ""
-                if target_msg.audio or target_msg.voice:
-                    es_audio = True
-                    nombre_archivo = getattr(target_msg.audio, "file_name", "") or getattr(target_msg.voice, "file_name", "") or ""
-                elif target_msg.document and (
-                    (target_msg.document.mime_type and "audio" in target_msg.document.mime_type)
-                    or any(getattr(a, "file_name", "").lower().endswith((".mp3", ".m4a", ".ogg", ".wav")) for a in getattr(target_msg.document, "attributes", []))
-                ):
-                    es_audio = True
-                    for a in getattr(target_msg.document, "attributes", []):
-                        if getattr(a, "file_name", ""):
-                            nombre_archivo = getattr(a, "file_name", "")
-                elif target_msg.is_reply:
-                    reply = await target_msg.get_reply_message()
-                    if reply and (reply.audio or reply.voice or (reply.document and (
-                        (reply.document.mime_type and "audio" in reply.document.mime_type)
-                        or any(getattr(a, "file_name", "").lower().endswith((".mp3", ".m4a", ".ogg", ".wav")) for a in getattr(reply.document, "attributes", []))
-                    ))):
-                        target_msg = reply
-                        es_audio = True
-                        if target_msg.document:
-                            for a in getattr(target_msg.document, "attributes", []):
-                                if getattr(a, "file_name", ""):
-                                    nombre_archivo = getattr(a, "file_name", "")
+            if isinstance(info_cat, dict):
+                info_cat["es_adicional"] = True
+            item_cola = {
+                "ruta": ruta,
+                "info": info_cat,
+                "titulo": tit_cand,
+                "msg_id_origen": target_msg.id
+            }
+            cola_reproduccion.append(item_cola)
 
-                if es_audio:
-                    os.makedirs(CARPETA_MEDITACIONES, exist_ok=True)
-                    info_cat = identificar_audio_catalogo(event.raw_text or "", nombre_archivo)
-                    if not info_cat and ("MARIO CARRILLO" in texto or "MARIO CARRILLO" in nombre_archivo.upper() or es_audio_adicional_bot):
-                        m_tit = re.search(r"«([^»]+)»", texto_raw)
-                        tit_m = m_tit.group(1).strip() if m_tit else nombre_archivo.replace(".mp3", "")
-                        info_cat = {
-                            "numero": "",
-                            "tipo": "MENSAJE",
-                            "titulo": tit_m,
-                            "maestro": "JESUS MARIO CARRILLO DURAN",
-                            "es_mario": True,
-                            "es_adicional": True,
-                            "espera_post_meditacion_min": 30
-                        }
-                    txt_horario, lbl_tarea = determinar_fecha_y_etiqueta_tarea(event.raw_text or "")
-                    es_para_hoy = "hoy" in txt_horario.lower() or es_audio_adicional_bot
+            if not reproduccion_iniciada and len(cola_reproduccion) > 0:
+                ruta_meditacion = cola_reproduccion[0]["ruta"]
+                info_catalogo_hoy = cola_reproduccion[0].get("info")
 
-                    if es_para_hoy:
-                        if not cola_reproduccion:
-                            pista_3am_ini = await asyncio.to_thread(obtener_pista_oficial_3am)
-                            if pista_3am_ini:
-                                cola_reproduccion.append(pista_3am_ini)
-                        tit_cand = (info_cat or {}).get("titulo") or nombre_archivo or f"Audio #{len(cola_reproduccion) + 1}"
-                        if any(
-                            it.get("msg_id_origen") == target_msg.id
-                            or (tit_cand and str(it.get("titulo", "")).strip().lower() == tit_cand.strip().lower())
-                            for it in cola_reproduccion
-                        ):
-                            return
-                        idx_nuevo = len(cola_reproduccion) + 1
-                        nombre_f = f"meditacion_hoy_{idx_nuevo}_{target_msg.id}.mp3"
-                        ruta = os.path.join(CARPETA_MEDITACIONES, nombre_f)
-                        await client.download_media(target_msg, file=ruta)
+            if MEJORA_AUDIO:
+                asyncio.create_task(preparar_audio_eq(ruta))
 
-                        if isinstance(info_cat, dict):
-                            info_cat["es_adicional"] = True
-                        item_cola = {
-                            "ruta": ruta,
-                            "info": info_cat,
-                            "titulo": tit_cand,
-                            "msg_id_origen": target_msg.id
-                        }
-                        cola_reproduccion.append(item_cola)
-
-                        if not reproduccion_iniciada and len(cola_reproduccion) > 0:
-                            ruta_meditacion = cola_reproduccion[0]["ruta"]
-                            info_catalogo_hoy = cola_reproduccion[0].get("info")
-
-                        if MEJORA_AUDIO:
-                            asyncio.create_task(preparar_audio_eq(ruta))
-
-                        guardar_cola_hoy(cola_reproduccion)
-                        asyncio.create_task(asyncio.to_thread(pre_generar_caratulas_cola, list(cola_reproduccion)))
-                        print(f"Nueva meditación recibida y guardada para hoy ({lbl_tarea}):", ruta)
-                        await actualizar_panel_progreso(forzar=True)
-
-                        if not es_audio_adicional_bot:
-                            if info_cat:
-                                txt_card = formatear_info_audio(info_cat)
-                                await event.reply(f"✅ **Audio recibido y añadido a la lista de hoy (Pista #{len(cola_reproduccion)}):**\n\n{txt_card}\n\nLa Meditación Oficial de las 3:00 AM se mantiene de #1.")
-                                avisar_con_bot(f"📢 **{lbl_tarea} registrada (Pista #{len(cola_reproduccion)}):**\n\n{txt_card}")
-                            else:
-                                await event.reply(f"✅ Meditación recibida para hoy (Pista #{len(cola_reproduccion)}). La Meditación Oficial de las 3:00 AM se mantiene de #1.")
-                    else:
-                        ruta = os.path.join(CARPETA_MEDITACIONES, "meditacion_manana.mp3")
-                        await client.download_media(target_msg, file=ruta)
-                        item_manana = {
-                            "ruta": ruta,
-                            "info": info_cat,
-                            "titulo": (info_cat or {}).get("titulo") or nombre_archivo or "Audio para mañana"
-                        }
-                        guardar_cola_manana([item_manana])
-                        print(f"Nueva meditación recibida y guardada para mañana ({lbl_tarea}):", ruta)
-                        if info_cat:
-                            txt_card = formatear_info_audio(info_cat)
-                            await event.reply(f"✅ Meditación recibida para mañana ({txt_horario}). Se activará automáticamente mañana (la programación de la sala de hoy se mantiene intacta).*")
-                            avisar_con_bot(f"📢 **{lbl_tarea} registrada:**\n\n{txt_card}")
-                        else:
-                            await event.reply(f"✅ Meditación recibida para mañana. Programada para reproducirse {txt_horario}.")
+            guardar_cola_hoy(cola_reproduccion)
+            asyncio.create_task(asyncio.to_thread(pre_generar_caratulas_cola, list(cola_reproduccion)))
+            print("Audio adicional oficial del bot encolado para hoy:", ruta)
+            await actualizar_panel_progreso(forzar=True)
 
         # Escuchar comando /soyadmin
         @client.on(events.NewMessage(chats=entidad, pattern=r'(?i)^/soyadmin'))

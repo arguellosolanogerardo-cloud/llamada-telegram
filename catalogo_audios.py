@@ -32,12 +32,27 @@ def obtener_mensaje_por_numero(numero: int | str) -> dict | None:
     return cat.get("mensajes", {}).get(str(numero))
 
 
+_MARCADORES_CLIP_IGNORADO = (
+    "CAPTURADO DEL",
+    "MENSAJE ESPECIAL GUARDADO",
+    "TEXTO DEL CLIP",
+    "VOXORBITA",
+    "RADIO3",
+    "DETECTADO POR:",
+    "CAPTURADO POR:",
+    "CANAL DE TV ALANISO",
+    "AUDIO MP3 ·",
+)
+
+
 def _limpiar_fechas_horas_duraciones(texto: str) -> str:
-    """Elimina fechas (DD/MM/YYYY), horas (HH:MM) y duraciones (30 min) para no confundirlas con números de meditación."""
+    """Elimina fechas (DD/MM/YYYY), horas (HH:MM), frecuencias/tamaños y duraciones para no confundirlas con números de meditación."""
     if not texto:
         return ""
     t = re.sub(r"\b\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4}\b", " ", texto)
     t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?\b", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b\d{1,4}\.\d+\s*(?:fm|am|mhz|khz|mb|kb)\b", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b\d{1,2}[-_]\d{2}\s*(?:[-–—_]+\s*\d{1,2}[-_]\d{2})?\b", " ", t)
     t = re.sub(r"\b\d+[ \t]*(?:min|minuto|minutos|seg|segundo|segundos|hora|horas|d[ií]a|d[ií]as|%|pts|puntos)\b", " ", t, flags=re.IGNORECASE)
     return t
 
@@ -51,8 +66,13 @@ def identificar_audio_catalogo(texto: str = "", nombre_archivo: str = "") -> dic
     if not texto_combinado_raw:
         return None
 
+    texto_combinado_up = texto_combinado_raw.upper()
+    # Ignorar publicaciones/clips de Radio3 TV, capturas virales o resúmenes de clip
+    if any(k in texto_combinado_up for k in _MARCADORES_CLIP_IGNORADO):
+        return None
+
     # Si es un audio/mensaje del Maestro Jesús Mario Carrillo Durán, no pertenece al catálogo numerado de Alaniso
-    if any(k in texto_combinado_raw.upper() for k in ["MARIO CARRILLO", "JESUS MARIO CARRILLO", "JESÚS MARIO CARRILLO"]):
+    if any(k in texto_combinado_up for k in ["MARIO CARRILLO", "JESUS MARIO CARRILLO", "JESÚS MARIO CARRILLO"]):
         return None
 
     texto_combinado = _limpiar_fechas_horas_duraciones(texto_combinado_raw)
@@ -92,9 +112,17 @@ def identificar_audio_catalogo(texto: str = "", nombre_archivo: str = "") -> dic
             return item
 
     # 3. Detectar si el nombre del archivo empieza o contiene un número (ej: 14.mp3, med_14.mp3)
-    # Ignorar nombres de archivo internos como meditacion_hoy_2.mp3 o meditacion_extra_2_12345.mp3
-    if nombre_archivo and not re.match(r"^(?:meditacion_hoy|meditacion_extra|yt_extra|yt_dl|ytmp3)", nombre_archivo.lower()):
-        m_file = re.search(r"(?:^|[_\-\s])(\d{1,4})(?:[_\-\s]|\.mp3|\.wav|\.m4a|\.ogg)", nombre_archivo, re.IGNORECASE)
+    # Ignorar nombres de archivo internos o de capturas/clips
+    if nombre_archivo and not re.match(
+        r"^(?:meditacion_hoy|meditacion_extra|yt_extra|yt_dl|ytmp3|captura_|clip_|karaoke_|radio3|canal_de_tv)",
+        nombre_archivo.lower(),
+    ):
+        nombre_arch_limpio = re.sub(
+            r"(?:^|[\s_\-])\d{1,2}[-_]\d{2}(?:[-–—_\s]+\d{1,2}[-_]\d{2})?(?=$|[\s_\-\.])",
+            " ",
+            nombre_archivo,
+        )
+        m_file = re.search(r"(?:^|[_\-\s])(\d{1,4})(?:[_\-\s]|\.mp3|\.wav|\.m4a|\.ogg)", nombre_arch_limpio, re.IGNORECASE)
         if m_file:
             num_str = m_file.group(1)
             if "mensaje" in nombre_archivo.lower() and num_str in mensajes:
@@ -180,7 +208,10 @@ def identificar_todos_los_audios(texto: str = "", nombre_archivo: str = "") -> l
         return []
 
     texto_combinado_raw = f"{texto or ''} {nombre_archivo or ''}".strip()
-    if any(k in texto_combinado_raw.upper() for k in ["MARIO CARRILLO", "JESUS MARIO CARRILLO", "JESÚS MARIO CARRILLO"]):
+    texto_combinado_up = texto_combinado_raw.upper()
+    if any(k in texto_combinado_up for k in _MARCADORES_CLIP_IGNORADO):
+        return []
+    if any(k in texto_combinado_up for k in ["MARIO CARRILLO", "JESUS MARIO CARRILLO", "JESÚS MARIO CARRILLO"]):
         return []
 
     texto_combinado = _limpiar_fechas_horas_duraciones(texto_combinado_raw)

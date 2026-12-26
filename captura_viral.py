@@ -1183,7 +1183,7 @@ def _construir_cmd_recorte(
     v_enc = (
         ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-b:v", "0"]
         if usar_nvenc
-        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]
+        else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"]
     )
     cmd = [fbin, "-y", "-hide_banner", "-loglevel", "error"]
     if visual_src and os.path.exists(visual_src):
@@ -1322,7 +1322,7 @@ def recortar_clip_retroactivo(
                 dur_visual=dur_visual if v_src == visual_src else 0.0,
             )
             try:
-                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=240)
                 if res.returncode == 0 and os.path.exists(ruta_salida) and os.path.getsize(ruta_salida) > 10000:
                     modo_enc = "GPU NVENC" if use_gpu else "CPU libx264"
                     if a_flt:

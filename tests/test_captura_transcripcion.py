@@ -94,6 +94,58 @@ class TestCapturaTranscripcionUnicaVentana(unittest.TestCase):
             self.assertIn("<blockquote expandable>", html_tr)
             self.assertIn("[02:48]", html_tr)
 
+    def test_cola_capturas_ack_no_borra_hasta_confirmar(self):
+        """La cola de capturas no debe borrar jobs en vuelo hasta recibir ACK y debe expirar los >300s."""
+        import time
+        import bot_comandos
+
+        with bot_comandos._CAPTURAS_LOCK:
+            backup = list(bot_comandos._COLA_CAPTURAS_VIRALES)
+            bot_comandos._COLA_CAPTURAS_VIRALES.clear()
+        try:
+            ahora = time.time()
+            with bot_comandos._CAPTURAS_LOCK:
+                bot_comandos._COLA_CAPTURAS_VIRALES.extend([
+                    {"id": "job_vivo_1", "created_at": ahora},
+                    {"id": "job_vivo_2", "created_at": ahora},
+                    {"id": "job_expirado", "created_at": ahora - 350.0},
+                ])
+
+            # Sin ACK: conserva los vigentes y purga el expirado (>300s)
+            pend1 = bot_comandos._gestionar_cola_capturas_ack([])
+            ids1 = [j["id"] for j in pend1]
+            self.assertEqual(ids1, ["job_vivo_1", "job_vivo_2"])
+
+            # Volver a leer sin ACK no debe perder ningún job
+            pend2 = bot_comandos._gestionar_cola_capturas_ack(None)
+            self.assertEqual([j["id"] for j in pend2], ["job_vivo_1", "job_vivo_2"])
+
+            # Con ACK de job_vivo_1: solo borra ese
+            pend3 = bot_comandos._gestionar_cola_capturas_ack(["job_vivo_1"])
+            self.assertEqual([j["id"] for j in pend3], ["job_vivo_2"])
+        finally:
+            with bot_comandos._CAPTURAS_LOCK:
+                bot_comandos._COLA_CAPTURAS_VIRALES[:] = backup
+
+    def test_construir_cmd_recorte_usa_ultrafast_en_cpu(self):
+        """En modo CPU, _construir_cmd_recorte debe usar -preset ultrafast para evitar timeouts en clips largos."""
+        from captura_viral import _construir_cmd_recorte
+
+        cmd = _construir_cmd_recorte(
+            fbin="ffmpeg",
+            ruta_audio="audio.mp3",
+            t_inicio=0.0,
+            duracion=180.0,
+            ruta_salida="out.mp4",
+            visual_src=None,
+            ass_filter="",
+            usar_nvenc=False,
+        )
+        idx = cmd.index("-preset")
+        self.assertEqual(cmd[idx + 1], "ultrafast")
+        idx_crf = cmd.index("-crf")
+        self.assertEqual(cmd[idx_crf + 1], "28")
+
 
 if __name__ == "__main__":
     unittest.main()

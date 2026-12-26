@@ -453,6 +453,27 @@ def _disparar_workflow_descarga_youtube(vid_target: str, programar: bool = False
         return False
 
 
+def _resolver_sha_media_cache() -> str | None:
+    """Obtiene el SHA actual de la rama media-cache para evitar caché 404 de Fastly en raw.githubusercontent.com."""
+    try:
+        url_ref = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/git/ref/heads/media-cache"
+        headers = {
+            "User-Agent": "BotLlamadasTelegram",
+            "Accept": "application/vnd.github.v3+json",
+        }
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url_ref, headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        sha = str((data.get("object") or {}).get("sha") or "").strip()
+        return sha if len(sha) >= 7 else None
+    except Exception as e_sha:
+        log_debug(f"Nota resolviendo SHA de media-cache: {e_sha}")
+        return None
+
+
 def _descargar_desde_media_cache(
     vid_target: str,
     cache_clean: str,
@@ -460,13 +481,18 @@ def _descargar_desde_media_cache(
     pausa_seg: float = 3.0,
     progreso_callback=None,
 ) -> str | None:
-    """Descarga atómicamente yt_clean_<vid>.mp3 desde GitHub Raw (media-cache o main)."""
-    urls_raw_git = [
-        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/media-cache/data/meditaciones/yt_clean_{vid_target}.mp3",
-        f"https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram/main/data/meditaciones/yt_clean_{vid_target}.mp3",
-    ]
+    """Descarga atómicamente yt_clean_<vid>.mp3 desde GitHub Raw (priorizando commit SHA de media-cache)."""
+    base_raw = "https://raw.githubusercontent.com/arguellosolanogerardo-cloud/llamada-telegram"
     tmp_path = f"{cache_clean}.tmp.{os.getpid()}.{threading.get_ident()}"
     for intento_cdn in range(max(1, int(max_reintentos))):
+        urls_raw_git = []
+        sha_mc = _resolver_sha_media_cache()
+        if sha_mc:
+            urls_raw_git.append(f"{base_raw}/{sha_mc}/data/meditaciones/yt_clean_{vid_target}.mp3")
+        urls_raw_git.extend([
+            f"{base_raw}/media-cache/data/meditaciones/yt_clean_{vid_target}.mp3",
+            f"{base_raw}/main/data/meditaciones/yt_clean_{vid_target}.mp3",
+        ])
         for url_raw_git in urls_raw_git:
             try:
                 url_nocache = f"{url_raw_git}?t={int(time.time())}"
@@ -1156,6 +1182,24 @@ _ESTADO_REPRODUCCION_VIVO = {
 _COLA_CAPTURAS_VIRALES: list[dict] = []
 
 
+def _gestionar_cola_capturas_ack(ack_ids: list[str] | None = None) -> list[dict]:
+    """Gestiona la cola de capturas virales con ACK explícito (sin borrado destructivo).
+    1. Expira jobs con más de 300s de antigüedad.
+    2. Elimina únicamente los jobs confirmados en `ack_ids`.
+    3. Retorna una copia de los jobs pendientes aún no confirmados.
+    """
+    ahora = time.time()
+    ack_set = {str(x).strip() for x in (ack_ids or []) if str(x).strip()}
+    with _CAPTURAS_LOCK:
+        _COLA_CAPTURAS_VIRALES[:] = [
+            j for j in _COLA_CAPTURAS_VIRALES
+            if isinstance(j, dict)
+            and (ahora - float(j.get("created_at", 0.0) or 0.0)) <= 300.0
+            and str(j.get("id") or "").strip() not in ack_set
+        ]
+        return list(_COLA_CAPTURAS_VIRALES)
+
+
 _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
@@ -1279,9 +1323,11 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path.startswith("/api/capturas_pendientes"):
-            with _CAPTURAS_LOCK:
-                pendientes = list(_COLA_CAPTURAS_VIRALES)
-                _COLA_CAPTURAS_VIRALES.clear()
+            parsed_q = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_q.query)
+            ack_raw = (qs.get("ack") or [""])[0]
+            ack_list = [x.strip() for x in ack_raw.split(",") if x.strip()] if ack_raw else []
+            pendientes = _gestionar_cola_capturas_ack(ack_list)
             self._send_json(200, {"status": "ok", "jobs": pendientes})
             return
         if self.path.startswith("/api/estado_captura"):
@@ -1585,124 +1631,6 @@ class HealthHandler(BaseHTTPRequestHandler):
             except Exception as e_ec:
                 self._send_json(500, {"status": "error", "message": str(e_ec)})
                 return
-        if self.path.startswith("/api/reproduccion_actual"):
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-                with _CAPTURAS_LOCK:
-                    _ESTADO_REPRODUCCION_VIVO.update({
-                        "activo": bool(datos.get("activo", False)),
-                        "modo": str(datos.get("modo", "reproduccion")),
-                        "numero": str(datos.get("numero", "")),
-                        "tipo": str(datos.get("tipo", "MEDITACION")),
-                        "titulo": str(datos.get("titulo", "")),
-                        "maestro": str(datos.get("maestro", "")),
-                        "posicion_seg": float(datos.get("posicion_seg", 0.0)),
-                        "duracion_seg": float(datos.get("duracion_seg", 0.0)),
-                        "en_pausa": bool(datos.get("en_pausa", False)),
-                        "timestamp_sync": time.time(),
-                    })
-                self._send_json(200, {"status": "ok"})
-            except Exception as e_rep:
-                self._send_json(400, {"status": "error", "error": str(e_rep)})
-            return
-
-        if self.path.startswith("/api/solicitar_captura"):
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-                init_data = str(datos.get("init_data", ""))
-                modo_req = str(datos.get("modo", "reproduccion")).strip().lower()
-                timestamp_t = float(datos.get("timestamp_t", 0.0))
-                ventana_seg = float(datos.get("ventana_seg", 120.0))
-                t_inicio_req = datos.get("t_inicio", None)
-                t_fin_req = datos.get("t_fin", None)
-
-                from captura_viral import validar_init_data_telegram
-                info_web = validar_init_data_telegram(init_data, BOT_TOKEN) if (init_data and BOT_TOKEN) else None
-                if not info_web and os.environ.get("DEV_LOCAL_TEST") != "1":
-                    if init_data or modo_req == "vivo":
-                        self._send_json(401, {"status": "error", "error": "Sesión de Telegram WebApp inválida o expirada."})
-                        return
-
-                u_obj = (info_web or {}).get("user") or {}
-                uid = int(u_obj.get("id", 0) or 0)
-                uname = str(u_obj.get("first_name") or u_obj.get("username") or "Participante").strip()
-                es_admin = uid in obtener_admin_ids() if uid else False
-
-                if modo_req == "vivo" and not es_admin:
-                    self._send_json(403, {"status": "error", "error": "Solo administradores pueden capturar micrófonos en vivo."})
-                    return
-
-                job_id = f"cap_{int(time.time() * 1000)}_{uid}"
-                job = {
-                    "id": job_id,
-                    "user_id": uid,
-                    "user_name": uname,
-                    "es_admin": es_admin,
-                    "solo_descarga": bool(datos.get("solo_descarga", False)),
-                    "titulo": str(datos.get("titulo", "")).strip(),
-                    "timestamp_t": timestamp_t,
-                    "t_inicio": float(t_inicio_req) if t_inicio_req is not None else None,
-                    "t_fin": float(t_fin_req) if t_fin_req is not None else None,
-                    "ventana_seg": max(5.0, min(300.0, ventana_seg)),
-                    "modo": modo_req,
-                    "created_at": time.time(),
-                }
-                with _CAPTURAS_LOCK:
-                    _COLA_CAPTURAS_VIRALES.append(job)
-                    if len(_COLA_CAPTURAS_VIRALES) > 30:
-                        del _COLA_CAPTURAS_VIRALES[:-30]
-                self._send_json(200, {"status": "ok", "job_id": job_id})
-            except Exception as e_cap:
-                self._send_json(500, {"status": "error", "error": str(e_cap)})
-            return
-
-        if self.path.startswith("/api/subir_audio_preview"):
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                if length <= 0 or length > 80 * 1024 * 1024:
-                    self._send_json(400, {"status": "error", "error": "Audio inválido"})
-                    return
-                body = self.rfile.read(length)
-                aud_p = os.path.join("/tmp", "audio_preview_actual.mp3")
-                with open(aud_p, "wb") as f_a:
-                    f_a.write(body)
-                self._send_json(200, {"status": "ok", "bytes": len(body)})
-            except Exception as e_au:
-                self._send_json(500, {"status": "error", "error": str(e_au)})
-            return
-
-        if self.path.startswith("/api/subir_clip_listo"):
-            try:
-                parsed_q = urllib.parse.urlparse(self.path)
-                qs = urllib.parse.parse_qs(parsed_q.query)
-                jid = re.sub(r"[^a-zA-Z0-9_\-]", "", (qs.get("job_id") or [""])[0])
-                length = int(self.headers.get("Content-Length", 0))
-                if not jid or length <= 0 or length > 60 * 1024 * 1024:
-                    self._send_json(400, {"status": "error", "error": "Clip inválido"})
-                    return
-                body = self.rfile.read(length)
-                clip_dir = os.path.join("/tmp", "clips_virales")
-                os.makedirs(clip_dir, exist_ok=True)
-                clip_p = os.path.join(clip_dir, f"{jid}.mp4")
-                with open(clip_p, "wb") as f_out:
-                    f_out.write(body)
-                # Limpiar clips antiguos (> 15)
-                try:
-                    archivos = sorted(
-                        [os.path.join(clip_dir, x) for x in os.listdir(clip_dir) if x.endswith(".mp4")],
-                        key=os.path.getmtime,
-                    )
-                    for viejo in archivos[:-15]:
-                        os.remove(viejo)
-                except Exception:
-                    pass
-                self._send_json(200, {"status": "ok"})
-            except Exception as e_up:
-                self._send_json(500, {"status": "error", "error": str(e_up)})
-            return
-
         if self.path.startswith("/limpiar_cola"):
             try:
                 limpiar_cola_y_temporales_render()
@@ -1774,11 +1702,24 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path.startswith("/api/ack_capturas"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                ack_ids = datos.get("ack_job_ids") or []
+                if isinstance(ack_ids, list) and ack_ids:
+                    _gestionar_cola_capturas_ack(ack_ids)
+                self._send_json(200, {"status": "ok"})
+            except Exception as e_ack:
+                self._send_json(400, {"status": "error", "error": str(e_ack)})
+            return
+
         if self.path.startswith("/api/reproduccion_actual"):
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 datos = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 incluir_jobs = bool(datos.get("incluir_capturas_pendientes", False))
+                ack_job_ids = datos.get("ack_job_ids") or []
                 pendientes = []
                 with _CAPTURAS_LOCK:
                     _ESTADO_REPRODUCCION_VIVO.update({
@@ -1793,9 +1734,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                         "en_pausa": bool(datos.get("en_pausa", False)),
                         "timestamp_sync": time.time(),
                     })
-                    if incluir_jobs and _COLA_CAPTURAS_VIRALES:
-                        pendientes = list(_COLA_CAPTURAS_VIRALES)
-                        _COLA_CAPTURAS_VIRALES.clear()
+                if incluir_jobs or ack_job_ids:
+                    pendientes = _gestionar_cola_capturas_ack(ack_job_ids)
                 resp_obj = {"status": "ok"}
                 if incluir_jobs:
                     resp_obj["jobs"] = pendientes
@@ -4405,6 +4345,25 @@ def escuchar_comandos() -> None:
                             fb_txt = "ℹ️ No hay reproducción activa en la sala en este momento."
                             show_al = True
                         else:
+                            chat_dst_cap = chat_id_cb or CHAT_ID
+                            if modo_actual == "vivo":
+                                txt_estado_cap = (
+                                    f"🔴 **Capturando momento en vivo [-2/+1 min]** *(por {user_nom_cb})*\n"
+                                    f"⏳ Grabando el siguiente minuto (+60s) para luego generar video karaoke, audio MP3 y transcripción..."
+                                )
+                                fb_txt = "🔴 Capturando momento [-2/+1 min]... se enviará video karaoke, MP3 y texto al completar +1 min."
+                            else:
+                                txt_estado_cap = (
+                                    f"🔴 **Capturando clip [-2/+1 min]** *(por {user_nom_cb})*\n"
+                                    f"⏳ Generando video karaoke, audio MP3 y transcripción..."
+                                )
+                                fb_txt = "🔴 Recortando clip [-2/+1 min] con subtítulos karaoke, audio MP3 y transcripción..."
+                            m_status_id = None
+                            try:
+                                if chat_dst_cap:
+                                    m_status_id = enviar_mensaje(chat_dst_cap, txt_estado_cap)
+                            except Exception:
+                                m_status_id = None
                             with _CAPTURAS_LOCK:
                                 _COLA_CAPTURAS_VIRALES.append({
                                     "id": f"cap_{int(time.time() * 1000)}_{user_id_cb}",
@@ -4416,14 +4375,12 @@ def escuchar_comandos() -> None:
                                     "post_seg": 60.0,
                                     "ventana_seg": 180.0,
                                     "modo": modo_actual,
+                                    "status_msg_id": m_status_id,
+                                    "chat_id": str(chat_dst_cap or ""),
                                     "created_at": time.time(),
                                 })
                                 if len(_COLA_CAPTURAS_VIRALES) > 30:
                                     del _COLA_CAPTURAS_VIRALES[:-30]
-                            if modo_actual == "vivo":
-                                fb_txt = "🔴 Capturando momento [-2/+1 min]... se enviará video karaoke, MP3 y texto al completar +1 min."
-                            else:
-                                fb_txt = "🔴 Recortando clip [-2/+1 min] con subtítulos karaoke, audio MP3 y transcripción..."
                             show_al = False
 
                         try:
@@ -4671,12 +4628,15 @@ def escuchar_comandos() -> None:
                 msg_id = msg["message_id"]
                 nombre = f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip()
 
-                # Ignorar mensajes automáticos de bot o sistema para prevenir ecos y bucles
-                if any(texto.startswith(prefix) for prefix in ("✅", "📢", "🕊️", "▶️", "🔍", "📋", "🧘✨", "🎙️", "ℹ️", "⚠️", "⛔", "[", "🔴", "⚪")):
+                # Ignorar mensajes automáticos de bot, publicaciones o clips para prevenir ecos, bucles y falsas tareas
+                if any(texto.startswith(prefix) for prefix in ("📺", "🎬", "🎧", "📝", "📸", "✅", "📢", "🕊️", "▶️", "🔍", "📋", "🧘✨", "🎙️", "ℹ️", "⚠️", "⛔", "[", "🔴", "⚪")):
                     continue
 
                 texto_upper = texto.upper()
                 if any(k in texto_upper for k in [
+                    "CAPTURADO DEL", "MENSAJE ESPECIAL GUARDADO", "TEXTO DEL CLIP",
+                    "RADIO3", "VOXORBITA", "AUDIO MP3 ·", "TRAMO:",
+                    "DETECTADO POR:", "CAPTURADO POR:", "CANAL DE TV ALANISO",
                     "DESDE GOOGLE DRIVE", "OBTENIDOS DESDE", "BUSCANDO AUDIO PARA",
                     "TAREA DEL DÍA", "TAREA DEL DIA", "LISTA DE REPRODUCCIÓN",
                     "REPRODUCIENDO MEDITACIÓN", "INICIANDO REPRODUCCIÓN", "PROGRAMADOS PARA REPRODUCIRSE"
@@ -4692,7 +4652,7 @@ def escuchar_comandos() -> None:
                     "TAREA DEL DÍA", "TAREA DEL DIA",
                     "MEDITACION DE HOY", "MENSAJE DE HOY"
                 ]) or (
-                    any(t_pal in texto_upper for t_pal in ["TAREA", "MEDITACION", "MEDITACIÓN", "MENSAJE"])
+                    "TAREA" in texto_upper
                     and any(w in texto_upper for w in ["MAÑANA", "MANANA", "PARA HOY", "MARTES", "MIERCOLES", "JUEVES", "VIERNES", "SABADO", "DOMINGO", "LUNES", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE", "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO", "JULIO", "AGOSTO", "SEPTIEMBRE"])
                     and re.search(r"\b\d{1,4}\b", texto_upper)
                 )
@@ -4731,8 +4691,8 @@ def escuchar_comandos() -> None:
                                 reply_to_message_id=msg_id
                             )
 
-                        # Si es declaración de tarea (en el grupo o en privado por admin)
-                        if es_tarea_declarada or (CHAT_ID and str(chat_id) == str(CHAT_ID) and audio_obj):
+                        # Si es declaración explícita de tarea (en el grupo o en privado por admin)
+                        if es_tarea_declarada:
                             if not es_mensaje_de_admin(msg, chat_id):
                                 # Si un usuario no administrador menciona la tarea, solo entregarle la tarea actual que ya fue fijada por los admins
                                 log_debug(f"Usuario no admin {user_id} intentó programar tarea. Bloqueado.")
