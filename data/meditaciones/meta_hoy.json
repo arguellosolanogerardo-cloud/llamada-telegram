@@ -6,5 +6,41 @@
   "maestro": "Alan",
   "detectado_como": "MEDITACION",
   "fecha_tarea_admin": "25/12/2026",
-  "fecha_iso": "2026-12-25"
+  "fecha_iso": "2026-12-25",
+  "es_oficial_3am": true,
+  "es_adicional": false,
+  "es_mario": false,
+  "cola_audios": [
+    {
+      "numero": 1068,
+      "tipo": "MEDITACION",
+      "titulo": "El tiempo se marcó con el tiempo que ahora viven",
+      "fecha": "05/01/20",
+      "maestro": "Alan",
+      "detectado_como": "MEDITACION",
+      "fecha_tarea_admin": "25/12/2026",
+      "fecha_iso": "2026-12-25",
+      "es_oficial_3am": true,
+      "es_adicional": false,
+      "es_mario": false
+    },
+    {
+      "numero": 23,
+      "tipo": "MEDITACION",
+      "titulo": "Padre, gracias porque soy tú hijo",
+      "fecha": "09/08/04",
+      "maestro": "Alaniso",
+      "detectado_como": "MEDITACION",
+      "es_adicional": true
+    },
+    {
+      "numero": 13,
+      "tipo": "MEDITACION",
+      "titulo": "Un viaje hacia las estrellas de la luz",
+      "fecha": "09/06/04",
+      "maestro": "Alaniso",
+      "detectado_como": "MEDITACION",
+      "es_adicional": true
+    }
+  ]
 }
