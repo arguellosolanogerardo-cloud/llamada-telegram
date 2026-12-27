@@ -14,8 +14,10 @@ import threading
 import traceback
 import shutil
 import tempfile
+import urllib.error
 import urllib.request
 import urllib.parse
+import uuid
 import wave
 try:
     from zoneinfo import ZoneInfo
@@ -395,28 +397,70 @@ def _enviar_media_con_bot(
     timeout_sec: int = 45,
     extra_fields: dict = None,
     custom_filename: str = None,
+    chat_id: str | int | None = None,
+    max_retries: int = 4,
+    error_out: dict | None = None,
 ) -> int | None:
     if not BOT_TOKEN or not ruta_archivo or not os.path.exists(ruta_archivo):
+        if isinstance(error_out, dict):
+            error_out.update({"code": 0, "description": "Token o archivo no disponible"})
         return None
-    boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}"
+
+    try:
+        tam_bytes = os.path.getsize(ruta_archivo)
+    except OSError as e_sz:
+        if isinstance(error_out, dict):
+            error_out.update({"code": 0, "description": str(e_sz)[:160]})
+        return None
+
+    if tam_bytes <= 0:
+        if isinstance(error_out, dict):
+            error_out.update({"code": 0, "description": "Archivo vacío (0 bytes)"})
+        return None
+    if tam_bytes > 49 * 1024 * 1024:
+        if isinstance(error_out, dict):
+            error_out.update({"code": 413, "description": f"Archivo supera 49 MB ({tam_bytes / (1024 * 1024):.1f} MB)"})
+        print(f"Nota enviando media ({endpoint}) con bot: archivo demasiado grande ({tam_bytes / (1024 * 1024):.1f} MB)")
+        return None
+
+    target_chat = str(chat_id or CHAT_ID or "").strip()
+    if not target_chat:
+        if isinstance(error_out, dict):
+            error_out.update({"code": 0, "description": "chat_id vacío"})
+        return None
+
     try:
         with open(ruta_archivo, "rb") as f:
             file_bytes = f.read()
+    except OSError as e_rd:
+        if isinstance(error_out, dict):
+            error_out.update({"code": 0, "description": str(e_rd)[:160]})
+        return None
 
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}"
+    filename = (custom_filename or os.path.basename(ruta_archivo)).replace('"', "_")
+    cur_caption = str(caption or "").strip()
+    if len(cur_caption) > 1000:
+        cur_caption = cur_caption[:999].rstrip() + "…"
+    cur_markup = reply_markup
+    cur_extra = dict(extra_fields) if isinstance(extra_fields, dict) else {}
+    intentos_max = max(1, int(max_retries or 1))
+    intento = 0
+
+    while intento < intentos_max:
+        intento += 1
+        boundary = f"----TobyMedia{uuid.uuid4().hex}"
         body = bytearray()
-        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{CHAT_ID}\r\n".encode("utf-8"))
-        if caption:
-            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode("utf-8"))
-        if reply_markup:
-            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"reply_markup\"\r\n\r\n{json.dumps(reply_markup, ensure_ascii=False)}\r\n".encode("utf-8"))
-        if isinstance(extra_fields, dict):
-            for k_ex, v_ex in extra_fields.items():
-                if v_ex is None or v_ex == "":
-                    continue
-                body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k_ex}\"\r\n\r\n{v_ex}\r\n".encode("utf-8"))
-        filename = (custom_filename or os.path.basename(ruta_archivo)).replace("\"", "_")
-        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n".encode("utf-8"))
+        body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{target_chat}\r\n'.encode("utf-8"))
+        if cur_caption:
+            body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{cur_caption}\r\n'.encode("utf-8"))
+        if cur_markup:
+            body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="reply_markup"\r\n\r\n{json.dumps(cur_markup, ensure_ascii=False)}\r\n'.encode("utf-8"))
+        for k_ex, v_ex in cur_extra.items():
+            if v_ex is None or v_ex == "":
+                continue
+            body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{k_ex}"\r\n\r\n{v_ex}\r\n'.encode("utf-8"))
+        body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\nContent-Type: {mime_type}\r\n\r\n'.encode("utf-8"))
         body.extend(file_bytes)
         body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
@@ -428,21 +472,97 @@ def _enviar_media_con_bot(
                 "User-Agent": "TobySalaBot/1.0",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as r:
-            raw_resp = r.read().decode("utf-8", errors="replace")
-            print(f"Media ({endpoint}) enviado con bot exitosamente:", r.status)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+                raw_resp = r.read().decode("utf-8", errors="replace")
+                print(f"Media ({endpoint}) enviado con bot exitosamente:", r.status)
+                try:
+                    data_r = json.loads(raw_resp)
+                    return (data_r.get("result") or {}).get("message_id")
+                except Exception:
+                    return None
+        except urllib.error.HTTPError as e_http:
+            raw_err = ""
             try:
-                data_r = json.loads(raw_resp)
-                return (data_r.get("result") or {}).get("message_id")
+                raw_err = e_http.read().decode("utf-8", errors="replace")
             except Exception:
-                return None
-    except Exception as e:
-        print(f"Nota enviando media ({endpoint}) con bot:", e)
-        return None
+                pass
+            desc = ""
+            retry_after = 0.0
+            try:
+                err_json = json.loads(raw_err) if raw_err else {}
+                desc = str(err_json.get("description") or "").strip()
+                retry_after = float((err_json.get("parameters") or {}).get("retry_after") or 0.0)
+            except Exception:
+                desc = raw_err.strip()
+            if not desc:
+                desc = f"HTTP {e_http.code}"
+            if BOT_TOKEN:
+                desc = desc.replace(BOT_TOKEN, "[REDACTED]")
+            desc = desc[:200]
+            if isinstance(error_out, dict):
+                error_out.update({"code": int(e_http.code), "description": desc})
+            print(f"Nota enviando media ({endpoint}) HTTP {e_http.code} (intento {intento}/{intentos_max}): {desc}")
+
+            if e_http.code == 429 and intento < intentos_max:
+                time.sleep(min(max(1.0, retry_after + 1.0), 45.0))
+                continue
+            if e_http.code == 400 and intento < intentos_max:
+                if cur_markup:
+                    cur_markup = None
+                    continue
+                if cur_extra.get("reply_to_message_id"):
+                    cur_extra.pop("reply_to_message_id", None)
+                    continue
+                if cur_caption and len(cur_caption) > 200:
+                    cur_caption = cur_caption[:180].rstrip() + "…"
+                    continue
+                break
+            if e_http.code >= 500 and intento < intentos_max:
+                time.sleep(min(2.0 * intento, 6.0))
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, OSError) as e_net:
+            msg_net = str(e_net)
+            if BOT_TOKEN:
+                msg_net = msg_net.replace(BOT_TOKEN, "[REDACTED]")
+            msg_net = msg_net[:200]
+            if isinstance(error_out, dict):
+                error_out.update({"code": 0, "description": msg_net})
+            print(f"Nota enviando media ({endpoint}) error de red (intento {intento}/{intentos_max}): {msg_net}")
+            if intento < intentos_max:
+                time.sleep(min(2.0 * intento, 6.0))
+                continue
+            break
+        except Exception as e:
+            msg_gen = str(e)
+            if BOT_TOKEN:
+                msg_gen = msg_gen.replace(BOT_TOKEN, "[REDACTED]")
+            if isinstance(error_out, dict):
+                error_out.update({"code": 0, "description": msg_gen[:200]})
+            print(f"Nota enviando media ({endpoint}) con bot:", msg_gen[:200])
+            break
+    return None
 
 
-def enviar_foto_con_bot(ruta_foto: str, caption: str = "", reply_markup: dict = None) -> int | None:
-    return _enviar_media_con_bot("sendPhoto", "photo", ruta_foto, "image/jpeg", caption=caption, reply_markup=reply_markup, timeout_sec=30)
+def enviar_foto_con_bot(
+    ruta_foto: str,
+    caption: str = "",
+    reply_markup: dict = None,
+    chat_id: str | int | None = None,
+    error_out: dict | None = None,
+) -> int | None:
+    return _enviar_media_con_bot(
+        "sendPhoto",
+        "photo",
+        ruta_foto,
+        "image/jpeg",
+        caption=caption,
+        reply_markup=reply_markup,
+        timeout_sec=45,
+        chat_id=chat_id,
+        error_out=error_out,
+    )
 
 
 def enviar_video_con_bot(
@@ -454,6 +574,8 @@ def enviar_video_con_bot(
     height: int = 720,
     supports_streaming: bool = True,
     reply_to_message_id: int = None,
+    chat_id: str | int | None = None,
+    error_out: dict | None = None,
 ) -> int | None:
     extra = {
         "supports_streaming": "true" if supports_streaming else None,
@@ -469,8 +591,10 @@ def enviar_video_con_bot(
         "video/mp4",
         caption=caption,
         reply_markup=reply_markup,
-        timeout_sec=90,
+        timeout_sec=120,
         extra_fields=extra,
+        chat_id=chat_id,
+        error_out=error_out,
     )
 
 
@@ -483,6 +607,8 @@ def enviar_audio_con_bot(
     reply_to_message_id: int = None,
     custom_filename: str = None,
     reply_markup: dict = None,
+    chat_id: str | int | None = None,
+    error_out: dict | None = None,
 ) -> int | None:
     extra = {
         "title": str(title)[:120] if title else None,
@@ -497,9 +623,11 @@ def enviar_audio_con_bot(
         "audio/mpeg",
         caption=caption,
         reply_markup=reply_markup,
-        timeout_sec=60,
+        timeout_sec=90,
         extra_fields=extra,
         custom_filename=custom_filename,
+        chat_id=chat_id,
+        error_out=error_out,
     )
     if res_id is None and reply_to_message_id:
         extra.pop("reply_to_message_id", None)
@@ -510,11 +638,40 @@ def enviar_audio_con_bot(
             "audio/mpeg",
             caption=caption,
             reply_markup=reply_markup,
-            timeout_sec=60,
+            timeout_sec=90,
             extra_fields=extra,
             custom_filename=custom_filename,
+            chat_id=chat_id,
+            error_out=error_out,
         )
     return res_id
+
+
+def enviar_documento_con_bot(
+    ruta_archivo: str,
+    caption: str = "",
+    reply_to_message_id: int = None,
+    custom_filename: str = None,
+    reply_markup: dict = None,
+    chat_id: str | int | None = None,
+    error_out: dict | None = None,
+) -> int | None:
+    extra = {
+        "reply_to_message_id": str(int(reply_to_message_id)) if reply_to_message_id else None,
+    }
+    return _enviar_media_con_bot(
+        "sendDocument",
+        "document",
+        ruta_archivo,
+        "application/octet-stream",
+        caption=caption,
+        reply_markup=reply_markup,
+        timeout_sec=90,
+        extra_fields=extra,
+        custom_filename=custom_filename,
+        chat_id=chat_id,
+        error_out=error_out,
+    )
 
 
 def generar_sonido_campana_gong(ruta_salida: str = os.path.join(CARPETA_MEDITACIONES, "campana.wav"), duracion: float = 3.5) -> str:
@@ -2975,12 +3132,15 @@ async def main() -> None:
                 RingBufferAudioVivo,
                 calcular_ventana_menos2_mas1,
                 calcular_ventana_retroactiva,
+                comprimir_mp4_para_telegram,
+                construir_markup_compartir,
                 formatear_mm_ss,
                 formatear_transcripcion_expandible,
                 generar_captura_momento,
                 generar_nombre_archivo_mp3,
                 generar_subtitulos_ass,
                 recortar_audio_mp3,
+                recortar_caption_telegram,
                 recortar_clip_retroactivo,
                 transcribir_tramo_audio,
             )
@@ -3201,27 +3361,23 @@ async def main() -> None:
                             print("Nota generando imagen fallback de captura:", e_img_fb)
 
                 rango_str = f"{formatear_mm_ss(t_ini)} → {formatear_mm_ss(t_fin)}"
-                caption = (
+                caption = recortar_caption_telegram(
                     f"✨ Mensaje Especial Detectado\n"
                     f"🎵 {titulo_j}\n"
                     f"⏱️ Tramo: {rango_str} ({formatear_mm_ss(dur_clip_int)})\n"
-                    f"📸 Capturado por: {uname_j}"
+                    f"📸 Capturado por: {uname_j}",
+                    1000,
                 )
-                texto_share = urllib.parse.quote(f"✨ Momento viral: {titulo_j} ({rango_str})")
-                markup_share = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "💬 Compartir en WhatsApp", "url": f"https://wa.me/?text={texto_share}"},
-                            {"text": "✈️ Reenviar en Telegram", "url": f"https://t.me/share/url?url=https://t.me&text={texto_share}"},
-                        ]
-                    ]
-                }
+                markup_share = construir_markup_compartir(titulo_j, rango_str)
+                chat_entrega = str(chat_dst or CHAT_ID)
 
                 solo_descarga = bool(job.get("solo_descarga"))
                 if not solo_descarga:
                     vid_msg_id = None
                     aud_msg_id = None
-                    if clip_gen:
+                    err_vid: dict = {}
+                    err_aud: dict = {}
+                    if clip_gen and os.path.exists(clip_gen):
                         vid_msg_id = enviar_video_con_bot(
                             clip_gen,
                             caption=caption,
@@ -3230,13 +3386,53 @@ async def main() -> None:
                             width=1280,
                             height=720,
                             supports_streaming=True,
+                            chat_id=chat_entrega,
+                            error_out=err_vid,
                         )
-                    elif img_gen:
-                        vid_msg_id = enviar_foto_con_bot(img_gen, caption=caption, reply_markup=markup_share)
+                        if vid_msg_id is None and os.path.exists(clip_gen) and os.path.getsize(clip_gen) > 20 * 1024 * 1024:
+                            mp4_opt = comprimir_mp4_para_telegram(clip_gen, max_bytes=20 * 1024 * 1024)
+                            if mp4_opt and os.path.exists(mp4_opt):
+                                vid_msg_id = enviar_video_con_bot(
+                                    mp4_opt,
+                                    caption=caption,
+                                    reply_markup=markup_share,
+                                    duration=dur_clip_int,
+                                    width=854,
+                                    height=480,
+                                    supports_streaming=True,
+                                    chat_id=chat_entrega,
+                                    error_out=err_vid,
+                                )
+
+                    if vid_msg_id is None:
+                        if not (img_gen and os.path.exists(img_gen)):
+                            try:
+                                img_gen = generar_captura_momento(
+                                    ruta_salida=ruta_jpg,
+                                    titulo=titulo_j,
+                                    maestro=maestro_j,
+                                    t_inicio=t_ini,
+                                    t_fin=t_fin,
+                                    capturado_por=uname_j,
+                                    ruta_video=ruta_src_video,
+                                    modo=modo_j,
+                                )
+                            except Exception as e_img_fb2:
+                                print("Nota generando foto fallback tras fallo sendVideo:", e_img_fb2)
+                        if img_gen and os.path.exists(img_gen):
+                            vid_msg_id = enviar_foto_con_bot(
+                                img_gen,
+                                caption=caption,
+                                reply_markup=markup_share,
+                                chat_id=chat_entrega,
+                                error_out=err_vid,
+                            )
 
                     if mp3_gen and os.path.exists(mp3_gen):
+                        if vid_msg_id:
+                            time.sleep(0.8)
                         nombre_mp3 = generar_nombre_archivo_mp3(titulo_j, t_ini)
-                        caption_mp3 = caption if not vid_msg_id else f"🎧 Audio MP3 · {titulo_j} ({rango_str})"
+                        caption_mp3 = caption if not vid_msg_id else recortar_caption_telegram(f"🎧 Audio MP3 · {titulo_j} ({rango_str})", 1000)
                         aud_msg_id = enviar_audio_con_bot(
                             mp3_gen,
                             caption=caption_mp3,
@@ -3246,7 +3442,18 @@ async def main() -> None:
                             reply_to_message_id=vid_msg_id,
                             custom_filename=nombre_mp3,
                             reply_markup=markup_share if not vid_msg_id else None,
+                            chat_id=chat_entrega,
+                            error_out=err_aud,
                         )
+                        if aud_msg_id is None:
+                            aud_msg_id = enviar_documento_con_bot(
+                                mp3_gen,
+                                caption=caption_mp3,
+                                reply_to_message_id=vid_msg_id,
+                                custom_filename=nombre_mp3,
+                                chat_id=chat_entrega,
+                                error_out=err_aud,
+                            )
 
                     if not texto_expandible:
                         texto_expandible = (
@@ -3256,31 +3463,49 @@ async def main() -> None:
 
                     reply_target_id = aud_msg_id or vid_msg_id
                     if texto_expandible:
+                        if reply_target_id:
+                            time.sleep(0.6)
                         enviado_tr = False
                         for target_rep in ([reply_target_id, None] if reply_target_id else [None]):
-                            try:
-                                url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-                                payload_obj = {
-                                    "chat_id": CHAT_ID,
-                                    "text": texto_expandible,
-                                    "parse_mode": "HTML",
-                                    "disable_web_page_preview": True,
-                                }
-                                if target_rep:
-                                    payload_obj["reply_to_message_id"] = target_rep
-                                payload_tr = json.dumps(payload_obj).encode("utf-8")
-                                urllib.request.urlopen(
-                                    urllib.request.Request(
-                                        url_msg_tr,
-                                        data=payload_tr,
-                                        headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
-                                    ),
-                                    timeout=15,
-                                ).close()
-                                enviado_tr = True
+                            url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+                            payload_obj = {
+                                "chat_id": chat_entrega,
+                                "text": texto_expandible,
+                                "parse_mode": "HTML",
+                                "disable_web_page_preview": True,
+                            }
+                            if target_rep:
+                                payload_obj["reply_to_message_id"] = target_rep
+                            payload_tr = json.dumps(payload_obj).encode("utf-8")
+                            for _tr_try in range(2):
+                                try:
+                                    urllib.request.urlopen(
+                                        urllib.request.Request(
+                                            url_msg_tr,
+                                            data=payload_tr,
+                                            headers={"Content-Type": "application/json", "User-Agent": "TobySalaBot/1.0"},
+                                        ),
+                                        timeout=15,
+                                    ).close()
+                                    enviado_tr = True
+                                    break
+                                except urllib.error.HTTPError as e_tr_http:
+                                    if e_tr_http.code == 429 and _tr_try == 0:
+                                        retry_after_tr = 5.0
+                                        try:
+                                            err_tr = json.loads(e_tr_http.read().decode("utf-8", errors="replace"))
+                                            retry_after_tr = float((err_tr.get("parameters") or {}).get("retry_after") or 5.0)
+                                        except Exception:
+                                            pass
+                                        time.sleep(min(max(1.0, retry_after_tr + 1.0), 30.0))
+                                        continue
+                                    print("Nota enviando transcripción expandible HTML:", e_tr_http)
+                                    break
+                                except Exception as e_tr_msg:
+                                    print("Nota enviando transcripción expandible HTML:", e_tr_msg)
+                                    break
+                            if enviado_tr:
                                 break
-                            except Exception as e_tr_msg:
-                                print("Nota enviando transcripción expandible HTML:", e_tr_msg)
                         if not enviado_tr:
                             try:
                                 import html as _html_tr
@@ -3289,7 +3514,7 @@ async def main() -> None:
                                 texto_plano = _html_tr.unescape(texto_plano)[:4000]
                                 url_msg_tr = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
                                 payload_plain_obj = {
-                                    "chat_id": CHAT_ID,
+                                    "chat_id": chat_entrega,
                                     "text": texto_plano,
                                     "disable_web_page_preview": True,
                                 }
@@ -3308,7 +3533,18 @@ async def main() -> None:
                     if vid_msg_id or aud_msg_id:
                         _borrar_aviso_captura(chat_dst, status_msg_id)
                     else:
-                        _notificar_fallo_captura("⚠️ No se pudo entregar el clip MP4 ni el audio MP3 a Telegram. Reintenta en unos momentos.")
+                        detalle_err = (
+                            err_vid.get("description")
+                            or err_aud.get("description")
+                            or ""
+                        )
+                        if BOT_TOKEN and detalle_err:
+                            detalle_err = detalle_err.replace(BOT_TOKEN, "[REDACTED]")
+                        detalle_err = str(detalle_err).strip()[:140]
+                        sufijo_err = f" ({detalle_err})" if detalle_err else ""
+                        _notificar_fallo_captura(
+                            f"⚠️ No se pudo entregar el clip MP4 ni el audio MP3 a Telegram{sufijo_err}. Reintenta en unos momentos."
+                        )
                 if clip_gen:
                     try:
                         jid = urllib.parse.quote(str(job.get("id") or ""))

@@ -117,6 +117,90 @@ def generar_nombre_archivo_mp3(titulo: str, t_inicio: float = 0.0) -> str:
     return f"{base}_{marca}.mp3"
 
 
+MAX_TELEGRAM_BOT_BYTES = 48 * 1024 * 1024
+
+
+def recortar_caption_telegram(caption: str, max_len: int = 1000) -> str:
+    """Recorta un caption de Telegram de forma segura para evitar CAPTION_TOO_LONG (límite 1024)."""
+    limpio = str(caption or "").strip()
+    limite = max(16, int(max_len))
+    if len(limpio) <= limite:
+        return limpio
+    corte = max(1, limite - 1)
+    esp = limpio.rfind(" ", int(corte * 0.6), corte)
+    if esp > 0:
+        corte = esp
+    return limpio[:corte].rstrip() + "…"
+
+
+def construir_markup_compartir(titulo: str, rango_str: str) -> dict:
+    """Construye los botones inline de compartir con URL compacta y segura para Telegram."""
+    titulo_limpio = re.sub(r"[\x00-\x1f\x7f]+", " ", str(titulo or "Momento Especial"))
+    titulo_limpio = re.sub(r"\s+", " ", titulo_limpio).strip()
+    if len(titulo_limpio) > 72:
+        titulo_limpio = titulo_limpio[:71].rstrip() + "…"
+    rango_limpio = re.sub(r"\s+", " ", str(rango_str or "")).strip()[:32]
+    resumen = f"Momento viral: {titulo_limpio}" + (f" ({rango_limpio})" if rango_limpio else "")
+    texto_share = urllib.parse.quote(resumen, safe="")
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "💬 Compartir en WhatsApp", "url": f"https://wa.me/?text={texto_share}"},
+                {"text": "✈️ Reenviar en Telegram", "url": f"https://t.me/share/url?url=https://t.me&text={texto_share}"},
+            ]
+        ]
+    }
+
+
+def comprimir_mp4_para_telegram(
+    ruta_mp4: str,
+    max_bytes: int = MAX_TELEGRAM_BOT_BYTES,
+) -> Optional[str]:
+    """Comprime un MP4 si supera `max_bytes` para cumplir el límite de subida de Bot API."""
+    if not ruta_mp4 or not os.path.exists(ruta_mp4):
+        return None
+    tam_actual = os.path.getsize(ruta_mp4)
+    if tam_actual <= max_bytes:
+        return ruta_mp4
+    fbin = obtener_ffmpeg_bin()
+    if not fbin:
+        return None
+
+    tmp_out = f"{ruta_mp4}.tgopt.mp4"
+    cmd = [
+        fbin, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", ruta_mp4,
+        "-vf", "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32", "-r", "12",
+        "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart",
+        tmp_out,
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        if res.returncode == 0 and os.path.exists(tmp_out):
+            tam_nuevo = os.path.getsize(tmp_out)
+            if 10000 < tam_nuevo < tam_actual:
+                shutil.move(tmp_out, ruta_mp4)
+                print(
+                    f"[captura_viral] MP4 recomprimido para Telegram: "
+                    f"{tam_actual / (1024 * 1024):.1f}MB -> {tam_nuevo / (1024 * 1024):.1f}MB"
+                )
+            else:
+                os.remove(tmp_out)
+        elif os.path.exists(tmp_out):
+            os.remove(tmp_out)
+    except Exception as e_cmp:
+        print(f"[captura_viral] Nota recomprimiendo MP4 para Telegram: {e_cmp}")
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except Exception:
+                pass
+
+    return ruta_mp4 if (os.path.exists(ruta_mp4) and os.path.getsize(ruta_mp4) <= max_bytes) else None
+
+
 def recortar_audio_mp3(
     ruta_audio: str,
     t_inicio: float,
@@ -1329,6 +1413,8 @@ def recortar_clip_retroactivo(
                         print(f"[captura_viral] Clip MP4 generado CON subtítulos karaoke ({modo_enc}, intento {idx}/{len(intentos)}).")
                     else:
                         print(f"[captura_viral] Clip MP4 generado SIN subtítulos ({modo_enc}, fallback intento {idx}/{len(intentos)}).")
+                    if os.path.getsize(ruta_salida) > MAX_TELEGRAM_BOT_BYTES:
+                        return comprimir_mp4_para_telegram(ruta_salida, max_bytes=MAX_TELEGRAM_BOT_BYTES)
                     return ruta_salida
                 err_txt = (res.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
                 print(f"[captura_viral] FFmpeg intento {idx}/{len(intentos)} ({'NVENC' if use_gpu else 'CPU'}) falló (rc={res.returncode}): {err_txt}")
