@@ -61,10 +61,11 @@ class TestAvisoPrevioBlindaje(unittest.TestCase):
         mock_impl.assert_not_called()
         self.assertFalse(os.path.exists(bot_comandos.RUTA_ULTIMO_AVISO), "No debe contaminar ultimo_aviso_previo.json")
 
+    @patch.object(bot_comandos, "_aviso_workflow_ya_ejecuto_hoy", return_value=False)
     @patch.object(bot_comandos, "_sincronizar_github_ultimo_aviso", return_value=False)
     @patch.object(bot_comandos, "_cargar_fecha_ultimo_aviso_remoto", return_value=None)
     @patch.object(bot_comandos, "_enviar_aviso_preparacion_sala_impl", return_value=77777)
-    def test_envia_una_sola_vez_en_ventana_726_y_bloquea_duplicado(self, mock_impl, mock_remoto, mock_sync):
+    def test_envia_una_sola_vez_en_ventana_726_y_bloquea_duplicado(self, mock_impl, mock_remoto, mock_sync, mock_wf):
         """A las 7:26 PM Colombia envía exactamente una vez y bloquea cualquier segundo intento el mismo día."""
         dt_726 = datetime(2026, 12, 21, 19, 26, tzinfo=TZ_COL)
         dt_730 = datetime(2026, 12, 21, 19, 30, tzinfo=TZ_COL)
@@ -83,14 +84,35 @@ class TestAvisoPrevioBlindaje(unittest.TestCase):
             reg = json.load(f)
         self.assertEqual(reg["fecha"], "2026-12-21")
 
+    @patch.object(bot_comandos, "_aviso_workflow_ya_ejecuto_hoy", return_value=False)
     @patch.object(bot_comandos, "_cargar_fecha_ultimo_aviso_remoto", return_value="2026-12-21")
     @patch.object(bot_comandos, "_enviar_aviso_preparacion_sala_impl", return_value=88888)
-    def test_bloquea_duplicado_si_github_ya_registro_hoy(self, mock_impl, mock_remoto):
-        """Si GitHub Actions ya envió el aviso a las 7:26 PM, Render a las 7:30 PM debe omitirlo."""
-        dt_730 = datetime(2026, 12, 21, 19, 30, tzinfo=TZ_COL)
-        res = bot_comandos.enviar_aviso_preparacion_sala(forzar=False, ahora_col=dt_730)
+    def test_bloquea_duplicado_si_github_ya_registro_hoy(self, mock_impl, mock_remoto, mock_wf):
+        """Si GitHub Actions ya envió el aviso a las 7:26 PM, Render a las 7:32 PM debe omitirlo."""
+        dt_732 = datetime(2026, 12, 21, 19, 32, tzinfo=TZ_COL)
+        res = bot_comandos.enviar_aviso_preparacion_sala(forzar=False, ahora_col=dt_732)
         self.assertIsNone(res)
         mock_impl.assert_not_called()
+
+    @patch.object(bot_comandos, "_aviso_workflow_ya_ejecuto_hoy", return_value=True)
+    @patch.object(bot_comandos, "_cargar_fecha_ultimo_aviso_remoto", return_value=None)
+    @patch.object(bot_comandos, "_enviar_aviso_preparacion_sala_impl", return_value=88888)
+    def test_bloquea_duplicado_si_workflow_aviso_ya_corre_o_termino_hoy(self, mock_impl, mock_remoto, mock_wf):
+        """Incluso antes del git push de ultimo_aviso_previo.json, si aviso_previo.yml ya corrió hoy debe omitirse."""
+        dt_732 = datetime(2026, 12, 27, 19, 32, tzinfo=TZ_COL)
+        res = bot_comandos.enviar_aviso_preparacion_sala(forzar=False, ahora_col=dt_732)
+        self.assertIsNone(res)
+        mock_impl.assert_not_called()
+
+    @patch.object(bot_comandos, "_es_entorno_render", return_value=True)
+    @patch.object(bot_comandos, "enviar_aviso_preparacion_sala", return_value=44444)
+    def test_render_http_aviso_difiere_a_github_actions_a_las_726(self, mock_enviar, mock_render):
+        """Un GET/POST a /aviso en Render a las 7:26 PM sin forzar debe diferirse hasta las 7:32 PM para no duplicar."""
+        dt_726 = datetime(2026, 12, 27, 19, 26, tzinfo=TZ_COL)
+        m_id, razon = bot_comandos._manejar_peticion_http_aviso(forzar=False, ahora_col=dt_726)
+        self.assertIsNone(m_id)
+        self.assertEqual(razon, "delegado_a_github_actions_hasta_1932")
+        mock_enviar.assert_not_called()
 
     @patch.object(bot_comandos, "_cargar_fecha_ultimo_aviso_remoto", return_value="2026-12-21")
     @patch.object(bot_comandos, "_enviar_aviso_preparacion_sala_impl", return_value=55555)
@@ -100,6 +122,13 @@ class TestAvisoPrevioBlindaje(unittest.TestCase):
         res = bot_comandos.enviar_aviso_preparacion_sala(forzar=True, ahora_col=dt_madrugada)
         self.assertEqual(res, 55555)
         self.assertEqual(mock_impl.call_count, 1)
+
+    def test_workflow_aviso_previo_pasa_github_token(self):
+        """aviso_previo.yml debe pasar GITHUB_TOKEN a Python para leer el estado remoto sin caché CDN."""
+        wf_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".github", "workflows", "aviso_previo.yml")
+        with open(wf_path, "r", encoding="utf-8") as f:
+            contenido = f.read()
+        self.assertIn("GITHUB_TOKEN:", contenido)
 
 
 if __name__ == "__main__":

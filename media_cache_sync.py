@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 MEDIA_CACHE_BRANCH = "media-cache"
 CARP_MED = os.path.join("data", "meditaciones")
+MAX_GITHUB_BLOB_BYTES = 90 * 1024 * 1024  # GitHub rechaza blobs >= 100 MB
 
 
 def _obtener_git_bin() -> str:
@@ -96,7 +97,13 @@ def sincronizar_media_cache(
     locales_validos: list[tuple[str, str]] = []
     vistos_paths: set[str] = set()
     for ruta in archivos_mp3:
-        if not ruta or not os.path.isfile(ruta) or os.path.getsize(ruta) <= 1000:
+        if not ruta or not os.path.isfile(ruta):
+            continue
+        tam_f = os.path.getsize(ruta)
+        if tam_f <= 1000:
+            continue
+        if tam_f > MAX_GITHUB_BLOB_BYTES:
+            print(f"ℹ️ [media-cache] Omitiendo {os.path.basename(ruta)} ({round(tam_f/(1024*1024), 1)} MB > 90 MB límite GitHub).")
             continue
         nombre = os.path.basename(ruta)
         posix_path = f"data/meditaciones/{nombre}"

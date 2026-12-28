@@ -18,7 +18,22 @@ on:
         default: ''
         type: string
       user_id:
-        description: 'ID del usuario administrador solicitante'
+        description: 'ID del usuario solicitante'
+        required: false
+        default: ''
+        type: string
+      entregar_mp3:
+        description: 'Entregar audio MP3 (o partes <= 45 MB) directamente en Telegram (true/false)'
+        required: false
+        default: 'false'
+        type: string
+      user_nombre:
+        description: 'Nombre visible del usuario solicitante'
+        required: false
+        default: ''
+        type: string
+      msg_id_prog:
+        description: 'ID del mensaje de progreso en Telegram para actualizar'
         required: false
         default: ''
         type: string
@@ -30,6 +45,7 @@ concurrency:
 jobs:
   descargar-y-programar:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
@@ -40,8 +56,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Instalar dependencias
-        run: pip install -U yt-dlp requests imageio-ffmpeg
-      - name: Descargar audio limpio y subir a media-cache
+        run: |
+          pip install -U "yt-dlp[default]" requests imageio-ffmpeg || pip install -U yt-dlp requests imageio-ffmpeg
+      - name: Descargar audio limpio y entregar/sincronizar
         id: dl
         env:
           YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
@@ -50,35 +67,83 @@ jobs:
           TG_GROUP: ${{ secrets.TG_GROUP }}
           RAW_VIDEO_ID: ${{ inputs.video_id }}
           PROGRAMAR_FLAG: ${{ inputs.programar }}
+          ENTREGAR_MP3_FLAG: ${{ inputs.entregar_mp3 }}
+          USER_ID_SOL: ${{ inputs.user_id }}
+          USER_NOMBRE_SOL: ${{ inputs.user_nombre }}
+          MSG_ID_PROG: ${{ inputs.msg_id_prog }}
         run: |
           python - <<'PY'
           import os, re, json, time, subprocess, urllib.request
           from bot_comandos import (
               descargar_audio_youtube_robusto,
               procesar_programacion_yttarea,
+              entregar_audio_mp3_telegram,
               enviar_mensaje,
+              editar_mensaje,
           )
+          from radar_youtube import obtener_titulo_video
 
           raw = (os.environ.get("RAW_VIDEO_ID") or "").strip()
           m = re.search(r"(?:v=|\/|youtu\.be\/|shorts\/|live\/)([a-zA-Z0-9_-]{11})", raw)
           vid = m.group(1) if m else raw
           programar = (os.environ.get("PROGRAMAR_FLAG") or "false").strip().lower() in ("true", "1", "si", "yes")
+          entregar_mp3 = (os.environ.get("ENTREGAR_MP3_FLAG") or "false").strip().lower() in ("true", "1", "si", "yes")
           chat_id = (os.environ.get("CHAT_ID") or os.environ.get("TG_GROUP") or "-1002963691819").strip()
+          user_id = (os.environ.get("USER_ID_SOL") or "").strip() or None
+          user_nombre = (os.environ.get("USER_NOMBRE_SOL") or "").strip() or "Usuario"
+          msg_id_raw = (os.environ.get("MSG_ID_PROG") or "").strip()
+          msg_id_prog = int(msg_id_raw) if msg_id_raw.isdigit() else None
 
-          print(f"Procesando descarga auxiliar para video ID: {vid} (programar={programar})")
-          ruta, origen = descargar_audio_youtube_robusto(vid, permitir_offload_gh=False)
+          print(f"Procesando descarga auxiliar para video ID: {vid} (programar={programar}, entregar_mp3={entregar_mp3})")
+          tit_v = obtener_titulo_video(vid) or f"Audio {vid}"
+          ruta, origen = descargar_audio_youtube_robusto(vid, titulo_pista=tit_v, permitir_offload_gh=False)
 
           if ruta and os.path.exists(ruta) and os.path.getsize(ruta) > 1000:
-              mb = round(os.path.getsize(ruta) / (1024 * 1024), 2)
+              tam_bytes = os.path.getsize(ruta)
+              mb = round(tam_bytes / (1024 * 1024), 2)
               print(f"✅ Audio listo ({origen}): {ruta} ({mb} MB)")
               subprocess.run(["git", "config", "--global", "user.name", "github-actions[bot]"], check=False)
               subprocess.run(["git", "config", "--global", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
-              res_mc = subprocess.run(
-                  ["python", "media_cache_sync.py", "--merge", "--max-cache", "10", ruta],
-                  check=False,
-              )
-              if res_mc.returncode != 0:
-                  print(f"⚠️ media_cache_sync devolvió código {res_mc.returncode}")
+
+              if tam_bytes <= 90 * 1024 * 1024:
+                  res_mc = subprocess.run(
+                      ["python", "media_cache_sync.py", "--merge", "--max-cache", "10", ruta],
+                      check=False,
+                  )
+                  if res_mc.returncode != 0:
+                      print(f"⚠️ media_cache_sync devolvió código {res_mc.returncode}")
+              else:
+                  print(f"ℹ️ Audio de {mb} MB supera 90 MB (límite GitHub); se omitirá de media-cache y se entregará dividido vía Telegram.")
+
+              if entregar_mp3:
+                  ok_ent, env_priv, fids = entregar_audio_mp3_telegram(
+                      vid_target=vid,
+                      tit_v=tit_v,
+                      archivo_mp3=ruta,
+                      user_id_target=user_id,
+                      user_nombre_target=user_nombre,
+                      chat_origen=chat_id,
+                      m_id_prog=msg_id_prog,
+                      auto_borrar_progreso=False,
+                  )
+                  if ok_ent:
+                      print(f"✅ Audio MP3 entregado en Telegram (privado={env_priv}, partes={len(fids)}).")
+                  else:
+                      print(f"❌ Falló la entrega del audio MP3 a Telegram para {vid}.")
+                      teclado_mp3 = {
+                          "inline_keyboard": [
+                              [{"text": "🔄 Reintentar Audio MP3", "callback_data": f"ytmp3_{vid}"}]
+                          ]
+                      }
+                      txt_err_mp3 = (
+                          f"⚠️ El audio se descargó en el servidor auxiliar pero Telegram rechazó el envío: https://www.youtube.com/watch?v={vid}\n"
+                          f"Por favor intenta nuevamente en unos momentos."
+                      )
+                      if msg_id_prog and chat_id:
+                          editar_mensaje(chat_id, msg_id_prog, txt_err_mp3, reply_markup=teclado_mp3)
+                      elif chat_id:
+                          enviar_mensaje(chat_id, txt_err_mp3, reply_markup=teclado_mp3)
+                      raise SystemExit(1)
 
               if programar:
                   render_ok = False
@@ -100,6 +165,20 @@ jobs:
                       procesar_programacion_yttarea(vid, chat_destino=chat_id)
           else:
               print(f"❌ No se pudo descargar el audio para {vid} desde la nube.")
+              if entregar_mp3 and chat_id:
+                  teclado_mp3 = {
+                      "inline_keyboard": [
+                          [{"text": "🔄 Reintentar Audio MP3", "callback_data": f"ytmp3_{vid}"}]
+                      ]
+                  }
+                  txt_err_mp3 = (
+                      f"⚠️ No se pudo extraer el audio del video de YouTube ni desde el servidor auxiliar: https://www.youtube.com/watch?v={vid}\n"
+                      f"Por favor intenta nuevamente en unos momentos."
+                  )
+                  if msg_id_prog:
+                      editar_mensaje(chat_id, msg_id_prog, txt_err_mp3, reply_markup=teclado_mp3)
+                  else:
+                      enviar_mensaje(chat_id, txt_err_mp3, reply_markup=teclado_mp3)
               if programar and chat_id:
                   teclado = {
                       "inline_keyboard": [
@@ -116,3 +195,18 @@ jobs:
                   )
               raise SystemExit(1)
           PY
+      - name: Persistir catálogo de file_id en main
+        if: success()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f data/meditaciones/audios_registrados.json ]; then
+            git add data/meditaciones/audios_registrados.json
+            if ! git diff --staged --quiet; then
+              git commit -m "chore(audio): registrar file_id de audio YouTube [skip ci] [skip render]"
+              for i in 1 2 3; do
+                git pull --rebase -X theirs origin main && git push && break
+                sleep 2
+              done
+            fi
+          fi

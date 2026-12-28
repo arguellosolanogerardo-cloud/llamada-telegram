@@ -400,35 +400,294 @@ def _asegurar_ytdlp_actualizado() -> None:
 
 
 _GH_DL_LOCK = threading.Lock()
-_GH_DL_DISPATCHED: dict[tuple[str, bool], float] = {}
+_GH_DL_DISPATCHED: dict[tuple, float] = {}
+_YT_VID_LOCKS_GUARD = threading.Lock()
+_YT_VID_LOCKS: dict[str, threading.Lock] = {}
+_YTMP3_LOCK = threading.Lock()
+_YTMP3_EN_PROCESO: dict[tuple[str, str], dict] = {}
 
 
-def _disparar_workflow_descarga_youtube(vid_target: str, programar: bool = False, chat_id=None, user_id=None) -> bool:
+def _es_entorno_render() -> bool:
+    """Detecta si el proceso corre en Render (512 MB RAM, IP de datacenter y disco efímero)."""
+    return bool(
+        os.environ.get("RENDER")
+        or os.environ.get("RENDER_SERVICE_ID")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+    )
+
+
+def _obtener_lock_video_youtube(vid_target: str) -> threading.Lock:
+    with _YT_VID_LOCKS_GUARD:
+        lk = _YT_VID_LOCKS.get(vid_target)
+        if lk is None:
+            lk = threading.Lock()
+            _YT_VID_LOCKS[vid_target] = lk
+        return lk
+
+
+def _reservar_solicitud_ytmp3(vid_target: str, user_id_target=None, ventana_seg: float = 30.0) -> bool:
+    """Evita descargas y mensajes duplicados ante doble clic en el botón Obtener Audio MP3."""
+    clave = (str(vid_target or "").strip(), str(user_id_target or "").strip())
+    ahora = time.time()
+    with _YTMP3_LOCK:
+        # Limpiar entradas antiguas (> 15 min) para no crecer indefinidamente
+        expiradas = [k for k, v in _YTMP3_EN_PROCESO.items() if (ahora - float(v.get("ts", 0.0))) > 900.0]
+        for k in expiradas:
+            _YTMP3_EN_PROCESO.pop(k, None)
+        estado = _YTMP3_EN_PROCESO.get(clave)
+        if estado:
+            if estado.get("activo") and (ahora - float(estado.get("ts", 0.0))) < 600.0:
+                return False
+            if (ahora - float(estado.get("ts", 0.0))) < ventana_seg:
+                return False
+        _YTMP3_EN_PROCESO[clave] = {"activo": True, "ts": ahora}
+        return True
+
+
+def _liberar_solicitud_ytmp3(vid_target: str, user_id_target=None, exito: bool = True) -> None:
+    clave = (str(vid_target or "").strip(), str(user_id_target or "").strip())
+    with _YTMP3_LOCK:
+        if exito:
+            _YTMP3_EN_PROCESO[clave] = {"activo": False, "ts": time.time()}
+        else:
+            # Si falló, permitir reintento manual rápido
+            _YTMP3_EN_PROCESO.pop(clave, None)
+
+
+def _formatear_duracion_hms(segundos: float | int | None) -> str:
+    if not segundos or segundos <= 0:
+        return ""
+    total = int(round(segundos))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    return f"{m}m {s:02d}s"
+
+
+def _obtener_duracion_video_youtube(vid_target: str) -> int | None:
+    """Consulta rápida de duración (segundos) sin descargar el video."""
+    vid_target = str(vid_target or "").strip()
+    if not vid_target:
+        return None
+    url_yt = f"https://www.youtube.com/watch?v={vid_target}"
+    try:
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "yt_dlp",
+                "--skip-download",
+                "--no-playlist",
+                "--no-check-certificates",
+                "--socket-timeout", "10",
+                "--extractor-args", "youtube:player_client=visionos,android_vr",
+                "--print", "%(duration)s",
+                url_yt,
+            ],
+            capture_output=True, text=True, timeout=14
+        )
+        if res.returncode == 0 and res.stdout:
+            for linea in res.stdout.strip().splitlines():
+                txt = linea.strip()
+                if txt and txt.lower() != "na":
+                    try:
+                        val = int(float(txt))
+                        if val > 0:
+                            return val
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return None
+
+
+def _obtener_duracion_archivo_audio(ruta_audio: str, ff_bin: str | None = None) -> float | None:
+    """Obtiene la duración real en segundos de un archivo multimedia usando ffprobe o ffmpeg."""
+    if not ruta_audio or not os.path.exists(ruta_audio):
+        return None
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            r_p = subprocess.run(
+                [ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", ruta_audio],
+                capture_output=True, text=True, timeout=15
+            )
+            if r_p.returncode == 0 and r_p.stdout.strip():
+                val = float(r_p.stdout.strip())
+                if val > 0:
+                    return val
+        except Exception:
+            pass
+    ff_exe = ff_bin or _obtener_ffmpeg_bin()
+    if ff_exe:
+        try:
+            r_f = subprocess.run([ff_exe, "-i", ruta_audio], capture_output=True, text=True, errors="replace", timeout=15)
+            m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r_f.stderr or "")
+            if m_dur:
+                h, m, s = int(m_dur.group(1)), int(m_dur.group(2)), float(m_dur.group(3))
+                tot = h * 3600 + m * 60 + s
+                if tot > 0:
+                    return tot
+        except Exception:
+            pass
+    return None
+
+
+def _calcular_perfil_mp3_youtube(duracion_seg: float | None) -> dict:
+    """Calcula perfil óptimo de descarga y codificación MP3 en un solo paso según duración.
+    Evita generar archivos temporales de cientos de MB y previene timeouts en emisiones largas.
+    """
+    if duracion_seg is None or duracion_seg <= 0 or duracion_seg <= 1800:
+        return {
+            "bitrate": "192k",
+            "canales": 2,
+            "sample_rate": "44100",
+            "preferir_liviano": False,
+            "timeout_dl": 90,
+            "timeout_ff": 180,
+            "etiqueta": "alta fidelidad (192 kbps)",
+        }
+    if duracion_seg <= 3600:
+        return {
+            "bitrate": "96k",
+            "canales": 2,
+            "sample_rate": "44100",
+            "preferir_liviano": False,
+            "timeout_dl": 120,
+            "timeout_ff": 240,
+            "etiqueta": "optimizada (96 kbps)",
+        }
+    if duracion_seg <= 7200:
+        return {
+            "bitrate": "48k",
+            "canales": 1,
+            "sample_rate": "24000",
+            "preferir_liviano": True,
+            "timeout_dl": 240,
+            "timeout_ff": 420,
+            "etiqueta": "larga duración (48 kbps mono)",
+        }
+    # Emisiones muy largas (> 2 horas, ej. directos de 6-8 horas)
+    return {
+        "bitrate": "48k",
+        "canales": 1,
+        "sample_rate": "24000",
+        "preferir_liviano": True,
+        "timeout_dl": max(300, min(900, int(duracion_seg / 20))),
+        "timeout_ff": max(360, min(1200, int(duracion_seg / 15))),
+        "etiqueta": "emisión extendida (48 kbps mono)",
+    }
+
+
+def dividir_audio_para_telegram(ruta_mp3: str, max_mb: float = 44.0) -> list[str]:
+    """Divide un MP3 que supere el límite de Telegram (50 MB) en partes limpias <= max_mb usando stream-copy."""
+    if not ruta_mp3 or not os.path.exists(ruta_mp3):
+        return []
+    tam_bytes = os.path.getsize(ruta_mp3)
+    limite_bytes = int(max_mb * 1024 * 1024)
+    if tam_bytes <= limite_bytes:
+        return [ruta_mp3]
+
+    ff_bin = _obtener_ffmpeg_bin()
+    if not ff_bin:
+        return [ruta_mp3]
+
+    import math
+    import glob
+    tam_mb = tam_bytes / (1024 * 1024)
+    target_mb = (max_mb - 3.0) if max_mb > 6.0 else max(0.01, max_mb * 0.85)
+    num_partes = max(2, int(math.ceil(tam_mb / target_mb)))
+    min_seg = 60 if max_mb >= 5.0 else 2
+    dur_seg = _obtener_duracion_archivo_audio(ruta_mp3, ff_bin)
+    if dur_seg and dur_seg > min_seg:
+        seg_seg = max(min_seg, int(math.ceil(dur_seg / num_partes)))
+    else:
+        seg_seg = max(min_seg, int((target_mb * 1024 * 1024) / 6000))
+
+    max_permitido_bytes = min(int(48.5 * 1024 * 1024), int(max(max_mb * 1.15, max_mb + 0.02) * 1024 * 1024))
+    base_dir = os.path.dirname(os.path.abspath(ruta_mp3))
+    stem = os.path.splitext(os.path.basename(ruta_mp3))[0]
+    dir_partes = os.path.join(base_dir, f"{stem}_partes")
+    os.makedirs(dir_partes, exist_ok=True)
+
+    for factor in (1.0, 0.78, 0.6):
+        seg_actual = max(min_seg, int(seg_seg * factor))
+        for prev in glob.glob(os.path.join(dir_partes, "parte_*.mp3")):
+            try:
+                os.remove(prev)
+            except Exception:
+                pass
+        patron = os.path.join(dir_partes, "parte_%03d.mp3")
+        try:
+            r_seg = subprocess.run(
+                [
+                    ff_bin, "-y", "-i", ruta_mp3,
+                    "-vn", "-c:a", "copy",
+                    "-f", "segment",
+                    "-segment_time", str(seg_actual),
+                    "-reset_timestamps", "1",
+                    patron,
+                ],
+                capture_output=True, timeout=300
+            )
+            partes = sorted(
+                p for p in glob.glob(os.path.join(dir_partes, "parte_*.mp3"))
+                if os.path.getsize(p) > 1000
+            )
+            if r_seg.returncode == 0 and partes:
+                max_parte_bytes = max(os.path.getsize(p) for p in partes)
+                if max_parte_bytes <= max_permitido_bytes or factor <= 0.6:
+                    log_debug(f"✂️ Audio largo ({tam_mb:.1f} MB) dividido en {len(partes)} parte(s) para Telegram.")
+                    return partes
+        except Exception as e_seg:
+            log_debug(f"Nota dividiendo audio largo ({ruta_mp3}): {e_seg}")
+            break
+
+    return [ruta_mp3]
+
+
+def _disparar_workflow_descarga_youtube(
+    vid_target: str,
+    programar: bool = False,
+    chat_id=None,
+    user_id=None,
+    entregar_mp3: bool = False,
+    user_nombre: str = "",
+    msg_id_prog=None,
+) -> bool:
     """Dispara el workflow auxiliar en GitHub Actions para descargar el audio desde una IP no bloqueada."""
     vid_target = str(vid_target or "").strip()
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
     if not vid_target or not token or os.environ.get("GITHUB_ACTIONS"):
         return False
 
-    clave = (vid_target, bool(programar))
+    clave = (
+        vid_target,
+        bool(programar),
+        bool(entregar_mp3),
+        str(user_id or "") if entregar_mp3 else "",
+    )
     ahora = time.time()
     with _GH_DL_LOCK:
         ultimo = _GH_DL_DISPATCHED.get(clave, 0.0)
         if ahora - ultimo < 120.0:
-            log_debug(f"Workflow descargar_audio_youtube para {vid_target} (programar={programar}) en cooldown.")
+            log_debug(f"Workflow descargar_audio_youtube para {vid_target} (programar={programar}, entregar_mp3={entregar_mp3}) en cooldown.")
             return False
         _GH_DL_DISPATCHED[clave] = ahora
 
     try:
         url_gh = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/actions/workflows/descargar_audio_youtube.yml/dispatches"
+        inputs_payload = {
+            "video_id": vid_target,
+            "programar": "true" if programar else "false",
+            "chat_id": str(chat_id or ""),
+            "user_id": str(user_id or ""),
+            "entregar_mp3": "true" if entregar_mp3 else "false",
+            "user_nombre": str(user_nombre or "")[:80],
+            "msg_id_prog": str(msg_id_prog or ""),
+        }
         payload = json.dumps({
             "ref": "main",
-            "inputs": {
-                "video_id": vid_target,
-                "programar": "true" if programar else "false",
-                "chat_id": str(chat_id or ""),
-                "user_id": str(user_id or ""),
-            },
+            "inputs": inputs_payload,
         }).encode("utf-8")
         req = urllib.request.Request(
             url_gh,
@@ -444,7 +703,7 @@ def _disparar_workflow_descarga_youtube(vid_target: str, programar: bool = False
         with urllib.request.urlopen(req, timeout=12) as resp:
             ok = resp.status in (200, 201, 204)
             if ok:
-                log_debug(f"☁️ Workflow descargar_audio_youtube.yml disparado para {vid_target} (programar={programar}).")
+                log_debug(f"☁️ Workflow descargar_audio_youtube.yml disparado para {vid_target} (programar={programar}, entregar_mp3={entregar_mp3}).")
             return ok
     except Exception as e_gh:
         with _GH_DL_LOCK:
@@ -534,19 +793,77 @@ def _descargar_desde_media_cache(
     return None
 
 
-def _obtener_file_id_youtube_registrado(vid_target: str) -> str | None:
-    """Devuelve el file_id registrado en Telegram para un video de YouTube si existe."""
-    try:
-        db_aud = cargar_audios_registrados()
-        if not isinstance(db_aud, dict):
-            return None
+def _obtener_file_ids_youtube_registrados(vid_target: str, consultar_remoto: bool = False) -> list[str]:
+    """Devuelve la lista de file_id registrados en Telegram para un video de YouTube (soporta audio simple o dividido en partes)."""
+    def _extraer_de_db(db_obj) -> list[str]:
+        if not isinstance(db_obj, dict):
+            return []
         for clave in (f"YT_CLEAN_{vid_target}", f"YT_{vid_target}"):
-            reg = db_aud.get(clave)
-            if isinstance(reg, dict) and reg.get("file_id"):
-                return str(reg["file_id"]).strip()
+            reg = db_obj.get(clave)
+            if not isinstance(reg, dict):
+                continue
+            fids = reg.get("file_ids")
+            if isinstance(fids, list):
+                limpios = [str(x).strip() for x in fids if str(x or "").strip()]
+                if limpios:
+                    return limpios
+            fid = str(reg.get("file_id") or "").strip()
+            if fid:
+                return [fid]
+        return []
+
+    try:
+        locales = _extraer_de_db(cargar_audios_registrados())
+        if locales:
+            return locales
     except Exception:
         pass
-    return None
+
+    if consultar_remoto:
+        try:
+            remoto_db = None
+            token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+            if token:
+                import base64
+                api_url = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/contents/data/meditaciones/audios_registrados.json"
+                req_a = urllib.request.Request(api_url, headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github.v3+json",
+                    "User-Agent": "BotLlamadasTelegram",
+                })
+                with urllib.request.urlopen(req_a, timeout=5) as resp:
+                    api_d = json.loads(resp.read().decode("utf-8"))
+                    raw_b64 = api_d.get("content", "")
+                    if raw_b64:
+                        remoto_db = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+            if not remoto_db:
+                url_raw = f"{URL_RAW_AUDIOS_REGISTRADOS}?t={int(time.time() // 30)}"
+                req_r = urllib.request.Request(url_raw, headers={"User-Agent": "BotLlamadasTelegram"})
+                with urllib.request.urlopen(req_r, timeout=5) as resp:
+                    remoto_db = json.loads(resp.read().decode("utf-8"))
+            fids_rem = _extraer_de_db(remoto_db)
+            if fids_rem:
+                # Actualizar caché local con el registro encontrado remotamente
+                try:
+                    db_loc = cargar_audios_registrados()
+                    for clave in (f"YT_CLEAN_{vid_target}", f"YT_{vid_target}"):
+                        if isinstance(remoto_db, dict) and clave in remoto_db:
+                            db_loc[clave] = remoto_db[clave]
+                    os.makedirs(os.path.dirname(RUTA_AUDIOS_REGISTRADOS), exist_ok=True)
+                    with open(RUTA_AUDIOS_REGISTRADOS, "w", encoding="utf-8") as fw:
+                        json.dump(db_loc, fw, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+                return fids_rem
+        except Exception:
+            pass
+    return []
+
+
+def _obtener_file_id_youtube_registrado(vid_target: str) -> str | None:
+    """Devuelve el primer file_id registrado en Telegram para un video de YouTube si existe."""
+    fids = _obtener_file_ids_youtube_registrados(vid_target, consultar_remoto=False)
+    return fids[0] if fids else None
 
 
 def _descargar_desde_telegram_file_id(vid_target: str, cache_clean: str) -> str | None:
@@ -599,6 +916,7 @@ def descargar_audio_youtube_robusto(
     titulo_pista: str = "",
     progreso_callback=None,
     permitir_offload_gh: bool = True,
+    duracion_conocida_seg: int | None = None,
 ) -> tuple[str | None, str]:
     """Descarga el audio remasterizado y limpiado directamente de YouTube con múltiples capas de respaldo."""
     if not vid_target:
@@ -609,6 +927,28 @@ def descargar_audio_youtube_robusto(
     os.makedirs(carp_med, exist_ok=True)
     cache_clean = os.path.join(carp_med, f"yt_clean_{vid_target}.mp3")
 
+    vid_lock = _obtener_lock_video_youtube(vid_target)
+    with vid_lock:
+        return _descargar_audio_youtube_robusto_interno(
+            vid_target=vid_target,
+            cache_clean=cache_clean,
+            carp_med=carp_med,
+            titulo_pista=titulo_pista,
+            progreso_callback=progreso_callback,
+            permitir_offload_gh=permitir_offload_gh,
+            duracion_conocida_seg=duracion_conocida_seg,
+        )
+
+
+def _descargar_audio_youtube_robusto_interno(
+    vid_target: str,
+    cache_clean: str,
+    carp_med: str,
+    titulo_pista: str = "",
+    progreso_callback=None,
+    permitir_offload_gh: bool = True,
+    duracion_conocida_seg: int | None = None,
+) -> tuple[str | None, str]:
     # 1. Caché existente verificado de YouTube
     if os.path.exists(cache_clean) and os.path.getsize(cache_clean) > 1000:
         log_debug(f"Audio YouTube {vid_target} servido desde caché limpio local ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
@@ -619,8 +959,9 @@ def descargar_audio_youtube_robusto(
                 pass
         return (cache_clean, "YOUTUBE")
 
-    # 1a. Caché en Telegram (instantáneo si ya existe file_id <= 20 MB)
-    if _descargar_desde_telegram_file_id(vid_target, cache_clean):
+    # 1a. Caché en Telegram (instantáneo si ya existe file_id <= 20 MB de un audio simple)
+    fids_reg = _obtener_file_ids_youtube_registrados(vid_target, consultar_remoto=False)
+    if len(fids_reg) == 1 and _descargar_desde_telegram_file_id(vid_target, cache_clean):
         if progreso_callback:
             try:
                 progreso_callback(100, "⚡ *¡Audio recuperado al instante desde Telegram!*")
@@ -660,6 +1001,11 @@ def descargar_audio_youtube_robusto(
         except Exception:
             titulo_pista = f"Audio {vid_target}"
 
+    dur_seg = duracion_conocida_seg if (duracion_conocida_seg and duracion_conocida_seg > 0) else _obtener_duracion_video_youtube(vid_target)
+    perfil = _calcular_perfil_mp3_youtube(dur_seg)
+    if dur_seg:
+        log_debug(f"⏱️ Video {vid_target} duración={_formatear_duracion_hms(dur_seg)} ({dur_seg}s) -> perfil {perfil['etiqueta']}.")
+
     ff_bin = _obtener_ffmpeg_bin()
     raw_out_tmpl = os.path.join("data", f"yt_raw_{vid_target}.%(ext)s")
     tmp_clean_mp3 = os.path.join("data", f"yt_clean_{vid_target}.mp3")
@@ -691,7 +1037,7 @@ def descargar_audio_youtube_robusto(
     except Exception:
         pass
 
-    def _ejecutar_cmd_ytdlp(cmd_lista: list, prog_cb=None, timeout_seg=60):
+    def _ejecutar_cmd_ytdlp(cmd_lista: list, prog_cb=None, timeout_seg=90):
         cmd_c = list(cmd_lista)
         if "--newline" not in cmd_c:
             cmd_c = cmd_c[:-1] + ["--newline", cmd_c[-1]]
@@ -751,20 +1097,31 @@ def descargar_audio_youtube_robusto(
         except Exception:
             pass
 
-    # Detectar runtime JavaScript para habilitar solver EJS si está disponible
+    # Detectar runtime JavaScript explícitamente (yt-dlp solo activa deno por defecto)
     js_runtime_args = []
-    if shutil.which("node") or shutil.which("deno") or shutil.which("bun"):
-        js_runtime_args = ["--remote-components", "ejs:github"]
+    for _rt in ("deno", "node", "bun"):
+        if shutil.which(_rt):
+            js_runtime_args = ["--js-runtimes", _rt, "--remote-components", "ejs:github"]
+            break
+
+    # Para videos largos (>1h), priorizar stream compacto (ej. m4a 49k = 146 MB en vez de 388 MB para 7h)
+    if perfil.get("preferir_liviano"):
+        fmt_prim = "ba[abr<=70][ext=m4a]/ba[abr<=80]/wa[ext=m4a]/ba[ext=m4a]/ba[ext=webm]/ba/b"
+        fmt_alt = "ba[abr<=70][ext=m4a]/ba[abr<=80]/wa[ext=m4a]/ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"
+    else:
+        fmt_prim = "ba[ext=m4a]/ba[ext=webm]/ba/b"
+        fmt_alt = "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"
 
     estrategias_yt = [
-        ("VisionOS/AndroidVR IPv4", ["--force-ipv4", "--geo-bypass", "--extractor-args", "youtube:player_client=visionos,android_vr", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/b"]),
-        ("TV/Android IPv4", ["--force-ipv4", "--geo-bypass", "--extractor-args", "youtube:player_client=tv,android", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"]),
-        ("AndroidVR/iOS/MWeb DualStack", ["--geo-bypass", "--extractor-args", "youtube:player_client=android_vr,ios,mweb", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"]),
-        ("WebEmbedded/Safari IPv4", ["--force-ipv4", "--extractor-args", "youtube:player_client=web_embedded,web_safari", "-f", "ba[ext=m4a]/ba[ext=webm]/ba/18/b/best"]),
+        ("VisionOS/AndroidVR IPv4", False, ["--force-ipv4", "--geo-bypass", "--extractor-args", "youtube:player_client=visionos,android_vr", "-f", fmt_prim]),
+        ("TV/Android IPv4", False, ["--force-ipv4", "--geo-bypass", "--extractor-args", "youtube:player_client=tv,android", "-f", fmt_alt]),
+        ("AndroidVR/iOS/MWeb DualStack", True, ["--geo-bypass", "--extractor-args", "youtube:player_client=android_vr,ios,mweb", "-f", fmt_alt]),
+        ("WebEmbedded/Safari IPv4", True, ["--force-ipv4", "--extractor-args", "youtube:player_client=web_embedded,web_safari", "-f", fmt_alt]),
     ]
 
+    timeout_dl_actual = int(perfil.get("timeout_dl", 90))
     exito_yt = False
-    for idx_e, (nombre_est, extra_args) in enumerate(estrategias_yt, 1):
+    for idx_e, (nombre_est, usa_js, extra_args) in enumerate(estrategias_yt, 1):
         cmd_e = [
             sys.executable, "-m", "yt_dlp",
             "--http-chunk-size", "10M",
@@ -773,13 +1130,13 @@ def descargar_audio_youtube_robusto(
             "--no-check-certificates",
             "--socket-timeout", "25",
             "--retries", "2",
-        ] + extra_args + js_runtime_args + cookie_args + plugin_args + [
+        ] + extra_args + (js_runtime_args if usa_js else []) + cookie_args + plugin_args + [
             "--output", raw_out_tmpl,
             url_yt
         ]
         try:
-            log_debug(f"Iniciando extracción de YouTube para {vid_target} (Intento {idx_e}: {nombre_est})...")
-            rc_e, _ = _ejecutar_cmd_ytdlp(cmd_e, progreso_callback, timeout_seg=75)
+            log_debug(f"Iniciando extracción de YouTube para {vid_target} (Intento {idx_e}: {nombre_est}, timeout={timeout_dl_actual}s)...")
+            rc_e, _ = _ejecutar_cmd_ytdlp(cmd_e, progreso_callback, timeout_seg=timeout_dl_actual)
             matches_e = glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*"))
             if rc_e == 0 and any(os.path.getsize(m) > 1000 for m in matches_e):
                 exito_yt = True
@@ -792,25 +1149,35 @@ def descargar_audio_youtube_robusto(
         except Exception as e_est:
             log_debug(f"Error yt-dlp intento {idx_e} ({vid_target}): {e_est}")
 
-    # 3. Conversión a MP3 limpio
+    # 3. Conversión a MP3 limpio en un solo paso adaptativo
     raw_files = [m for m in glob.glob(os.path.join("data", f"yt_raw_{vid_target}.*")) if os.path.getsize(m) > 1000]
     archivo_final = None
+    perfil_usado = perfil
 
     if raw_files:
         raw_f = raw_files[0]
-        if raw_f.lower().endswith(".mp3"):
+        # Recalcular perfil usando la duración real del archivo si el sondeo previo no la devolvió
+        dur_real = dur_seg or _obtener_duracion_archivo_audio(raw_f, ff_bin)
+        perfil_ff = _calcular_perfil_mp3_youtube(dur_real)
+        perfil_usado = perfil_ff
+        if raw_f.lower().endswith(".mp3") and os.path.getsize(raw_f) <= int(48.5 * 1024 * 1024):
             archivo_final = raw_f
         elif ff_bin:
             if progreso_callback:
                 try:
-                    progreso_callback(75, "🎛️ *Codificando audio MP3 de alta fidelidad (192 kbps)...*")
+                    progreso_callback(75, f"🎛️ *Codificando audio MP3 ({perfil_ff['etiqueta']})...*")
                 except Exception:
                     pass
             try:
-                r_conv = subprocess.run(
-                    [ff_bin, "-y", "-i", raw_f, "-vn", "-acodec", "libmp3lame", "-b:a", "192k", "-ar", "44100", tmp_clean_mp3],
-                    capture_output=True, timeout=180
-                )
+                cmd_ff = [
+                    ff_bin, "-y", "-i", raw_f, "-vn",
+                    "-acodec", "libmp3lame",
+                    "-b:a", perfil_ff["bitrate"],
+                    "-ar", perfil_ff["sample_rate"],
+                    "-ac", str(perfil_ff["canales"]),
+                    tmp_clean_mp3,
+                ]
+                r_conv = subprocess.run(cmd_ff, capture_output=True, timeout=int(perfil_ff["timeout_ff"]))
                 if r_conv.returncode == 0 and os.path.exists(tmp_clean_mp3) and os.path.getsize(tmp_clean_mp3) > 1000:
                     archivo_final = tmp_clean_mp3
                     try:
@@ -827,12 +1194,13 @@ def descargar_audio_youtube_robusto(
 
     if archivo_final and os.path.exists(archivo_final) and os.path.getsize(archivo_final) > 1000:
         tam_mb = os.path.getsize(archivo_final) / (1024 * 1024)
-        if tam_mb > 49.0 and ff_bin:
+        # Solo recomprimir a 48k mono si aún no se codificó en perfil liviano y supera 48 MB
+        if tam_mb > 48.0 and ff_bin and perfil_usado.get("bitrate") != "48k":
             archivo_comp = os.path.join("data", f"yt_clean_{vid_target}_comp.mp3")
             try:
                 subprocess.run(
-                    [ff_bin, "-y", "-i", archivo_final, "-vn", "-acodec", "libmp3lame", "-b:a", "64k", archivo_comp],
-                    capture_output=True, timeout=120
+                    [ff_bin, "-y", "-i", archivo_final, "-vn", "-acodec", "libmp3lame", "-b:a", "48k", "-ar", "24000", "-ac", "1", archivo_comp],
+                    capture_output=True, timeout=max(180, int(perfil_usado.get("timeout_ff", 240)))
                 )
                 if os.path.exists(archivo_comp) and os.path.getsize(archivo_comp) > 1000:
                     try:
@@ -861,7 +1229,7 @@ def descargar_audio_youtube_robusto(
                     os.remove(tmp_clean_mp3)
                 except Exception:
                     pass
-            log_debug(f"✅ Audio {vid_target} («{titulo_pista}») extraído exitosamente de YouTube.")
+            log_debug(f"✅ Audio {vid_target} («{titulo_pista}») extraído exitosamente de YouTube ({round(os.path.getsize(cache_clean)/(1024*1024), 2)} MB).")
             return (cache_clean, "YOUTUBE")
         except Exception:
             return (archivo_final, "YOUTUBE")
@@ -887,6 +1255,373 @@ def descargar_audio_youtube_robusto(
 
     log_debug(f"❌ Extracción de YouTube falló para {vid_target}.")
     return (None, "")
+
+
+def entregar_audio_mp3_telegram(
+    vid_target: str,
+    tit_v: str,
+    archivo_mp3: str,
+    user_id_target=None,
+    user_nombre_target: str = "Usuario",
+    chat_origen=None,
+    m_id_prog=None,
+    actualizar_progreso=None,
+    auto_borrar_progreso: bool = False,
+) -> tuple[bool, bool, list[str]]:
+    """Envía un archivo MP3 (dividiéndolo automáticamente en partes <= 44 MB si supera el límite de Telegram).
+    Retorna (entregado_ok, enviado_privado, file_ids_subidos).
+    """
+    if not archivo_mp3 or not os.path.exists(archivo_mp3) or os.path.getsize(archivo_mp3) <= 1000:
+        return (False, False, [])
+
+    partes = dividir_audio_para_telegram(archivo_mp3, max_mb=44.0)
+    if not partes:
+        return (False, False, [])
+
+    total_partes = len(partes)
+    texto_fuente = "📺 **Fuente:** YouTube (Audio limpio MP3)"
+    if actualizar_progreso:
+        if total_partes > 1:
+            actualizar_progreso(90, f"📤 *Audio extenso: subiendo en {total_partes} partes a Telegram...*")
+        else:
+            actualizar_progreso(92, "📤 *Subiendo archivo de audio a Telegram...*")
+
+    enviado_priv = bool(user_id_target)
+    entregadas = 0
+    file_ids_subidos: list[str] = []
+    dir_partes_tmp = os.path.dirname(partes[0]) if total_partes > 1 else None
+
+    try:
+        for idx, ruta_p in enumerate(partes, 1):
+            sufijo_parte = f" (Parte {idx}/{total_partes})" if total_partes > 1 else ""
+            titulo_envio = f"{tit_v}{sufijo_parte}"
+            nota_parte = f"\n🧩 **Parte:** {idx} de {total_partes}" if total_partes > 1 else ""
+            caption_priv = (
+                f"🎧 **Audio descargado:** «{tit_v}»{nota_parte}\n"
+                f"{texto_fuente}\n"
+                f"🔗 https://www.youtube.com/watch?v={vid_target}\n\n"
+                f"✨ *Audio oficial solicitado para tu estudio.*"
+            )
+            caption_grp = (
+                f"🎧 **Audio descargado:** «{tit_v}»{nota_parte}\n"
+                f"👤 Para: {user_nombre_target}\n"
+                f"{texto_fuente}\n"
+                f"🔗 https://www.youtube.com/watch?v={vid_target}\n\n"
+                f"💡 *(Para recibir audios en privado, abre chat con EL ASISTENTE TOBY y presiona Iniciar).*"
+            )
+
+            ok_env = False
+            f_id_p = None
+            if enviado_priv and user_id_target:
+                ok_p, _, f_id_p = enviar_audio(
+                    user_id_target,
+                    ruta_p,
+                    caption=caption_priv,
+                    title=titulo_envio,
+                    performer="ALANISO / Maestro Mario Carrillo",
+                )
+                if ok_p:
+                    ok_env = True
+                else:
+                    enviado_priv = False
+
+            if not ok_env and chat_origen:
+                ok_g, _, f_id_g = enviar_audio(
+                    chat_origen,
+                    ruta_p,
+                    caption=caption_grp,
+                    title=titulo_envio,
+                    performer="ALANISO / Maestro Mario Carrillo",
+                )
+                if ok_g:
+                    ok_env = True
+                    f_id_p = f_id_p or f_id_g
+
+            if ok_env:
+                entregadas += 1
+                if f_id_p:
+                    file_ids_subidos.append(str(f_id_p))
+            if total_partes > 1 and idx < total_partes:
+                if actualizar_progreso:
+                    pct = min(98, 90 + int((idx / total_partes) * 8))
+                    actualizar_progreso(pct, f"📤 *Subiendo parte {idx + 1}/{total_partes} a Telegram...*")
+                time.sleep(1.2)
+    finally:
+        if dir_partes_tmp and dir_partes_tmp.endswith("_partes") and os.path.isdir(dir_partes_tmp):
+            shutil.rmtree(dir_partes_tmp, ignore_errors=True)
+
+    if file_ids_subidos:
+        reg_info = {
+            "video_id": f"CLEAN_{vid_target}",
+            "titulo": tit_v,
+            "fuente": "YOUTUBE",
+            "file_ids": file_ids_subidos,
+        }
+        guardar_audio_registrado(reg_info, file_id=file_ids_subidos[0])
+
+    entregado_ok = entregadas > 0
+    if entregado_ok:
+        detalle_partes = f" ({entregadas}/{total_partes} partes)" if total_partes > 1 else ""
+        if enviado_priv:
+            msg_ok = f"✅ ¡Audio entregado exitosamente{detalle_partes} a **{user_nombre_target}** en su Telegram privado! 🎧"
+        else:
+            msg_ok = f"✅ *¡Audio completado y entregado con éxito{detalle_partes} aquí en el grupo!* 🎧"
+        if actualizar_progreso:
+            actualizar_progreso(100, msg_ok)
+        elif m_id_prog and chat_origen:
+            editar_mensaje(
+                chat_origen,
+                m_id_prog,
+                f"🎧 **Audio MP3:** «{tit_v}»\n👤 *Solicitado por:* {user_nombre_target}\n\n{msg_ok}\n`[██████████]` **100%**"
+            )
+        if auto_borrar_progreso and m_id_prog and chat_origen:
+            time.sleep(27 * 60)
+            eliminar_mensaje(chat_origen, m_id_prog)
+    return (entregado_ok, enviado_priv, file_ids_subidos)
+
+
+def procesar_descarga_ytmp3(
+    vid_target: str,
+    user_id_target=None,
+    user_nombre_target: str = "Usuario",
+    chat_origen=None,
+    msg_id_origen=None,
+    auto_borrar_progreso: bool = True,
+) -> bool:
+    """Flujo completo del botón '🎧 Obtener Audio MP3': caché Telegram (1 o N partes),
+    media-cache, extracción adaptativa y offload a GitHub Actions para videos largos o IP bloqueada.
+    """
+    exito_final = False
+    m_id_prog = None
+    try:
+        from radar_youtube import obtener_titulo_video
+        tit_v = obtener_titulo_video(vid_target) or f"Audio {vid_target}"
+
+        if chat_origen:
+            m_id_prog = enviar_mensaje(
+                chat_origen,
+                f"🎧 **Obteniendo audio MP3:** «{tit_v}»\n"
+                f"👤 *Solicitado por:* {user_nombre_target}\n\n"
+                f"⏳ *Conectando y analizando stream...*\n"
+                f"`[░░░░░░░░░░]` **5%**",
+                reply_to_message_id=msg_id_origen
+            )
+
+        last_edit = [0.0]
+        last_p = [-1]
+
+        def actualizar_progreso(porcentaje: int, estado: str):
+            ahora = time.time()
+            if porcentaje != 100 and (ahora - last_edit[0] < 1.3 or porcentaje == last_p[0]):
+                return
+            last_edit[0] = ahora
+            last_p[0] = porcentaje
+
+            p_norm = max(0, min(100, porcentaje))
+            b_llenos = int(round((p_norm / 100.0) * 10))
+            b_vacios = 10 - b_llenos
+            barra = f"`[{'█' * b_llenos}{'░' * b_vacios}]` **{p_norm}%**"
+
+            txt_prog = (
+                f"🎧 **Obteniendo audio MP3:** «{tit_v}»\n"
+                f"👤 *Solicitado por:* {user_nombre_target}\n\n"
+                f"{estado}\n"
+                f"{barra}"
+            )
+            if m_id_prog and chat_origen:
+                editar_mensaje(chat_origen, m_id_prog, txt_prog)
+
+        texto_fuente = "📺 **Fuente:** YouTube (Audio limpio MP3)"
+
+        # 1. Revisar si ya contamos con file_id(s) de Telegram verificados (local o GitHub)
+        fids_clean = _obtener_file_ids_youtube_registrados(vid_target, consultar_remoto=True)
+        if fids_clean:
+            total_f = len(fids_clean)
+            actualizar_progreso(100, "⚡ *¡Audio en caché verificado! Enviando de inmediato...*")
+            enviado_priv_fid = bool(user_id_target)
+            enviados_fid = 0
+            for idx_f, fid_c in enumerate(fids_clean, 1):
+                suf_f = f" (Parte {idx_f}/{total_f})" if total_f > 1 else ""
+                nota_f = f"\n🧩 **Parte:** {idx_f} de {total_f}" if total_f > 1 else ""
+                caption_priv = (
+                    f"🎧 **Audio descargado:** «{tit_v}»{nota_f}\n"
+                    f"{texto_fuente}\n"
+                    f"🔗 https://www.youtube.com/watch?v={vid_target}\n\n"
+                    f"✨ *Audio oficial solicitado para tu estudio.*"
+                )
+                caption_grp = (
+                    f"🎧 **Audio descargado:** «{tit_v}»{nota_f}\n"
+                    f"👤 Para: {user_nombre_target}\n"
+                    f"{texto_fuente}\n"
+                    f"🔗 https://www.youtube.com/watch?v={vid_target}\n\n"
+                    f"💡 *(Para recibir audios en privado, abre chat con EL ASISTENTE TOBY y presiona Iniciar).*"
+                )
+                ok_f = False
+                if enviado_priv_fid and user_id_target:
+                    ok_pf, _, _ = enviar_audio(
+                        user_id_target,
+                        fid_c,
+                        caption=caption_priv,
+                        title=f"{tit_v}{suf_f}",
+                        performer="ALANISO / Maestro Mario Carrillo",
+                    )
+                    if ok_pf:
+                        ok_f = True
+                    else:
+                        enviado_priv_fid = False
+                if not ok_f and chat_origen:
+                    ok_gf, _, _ = enviar_audio(
+                        chat_origen,
+                        fid_c,
+                        caption=caption_grp,
+                        title=f"{tit_v}{suf_f}",
+                        performer="ALANISO / Maestro Mario Carrillo",
+                    )
+                    ok_f = ok_gf
+                if ok_f:
+                    enviados_fid += 1
+                if total_f > 1 and idx_f < total_f:
+                    time.sleep(0.8)
+
+            if enviados_fid > 0:
+                exito_final = True
+                det_f = f" ({enviados_fid}/{total_f} partes)" if total_f > 1 else ""
+                if enviado_priv_fid:
+                    actualizar_progreso(100, f"✅ ¡Audio entregado exitosamente{det_f} a **{user_nombre_target}** en su Telegram privado! 🎧")
+                else:
+                    actualizar_progreso(100, f"✅ *¡Audio completado y entregado con éxito{det_f} aquí en el grupo!* 🎧")
+                if auto_borrar_progreso and m_id_prog and chat_origen:
+                    time.sleep(27 * 60)
+                    eliminar_mensaje(chat_origen, m_id_prog)
+                return True
+
+        # 2. En Render (512 MB RAM), verificar primero caché local/media-cache y duración antes de descargar directo
+        carp_med = os.path.join("data", "meditaciones")
+        os.makedirs(carp_med, exist_ok=True)
+        cache_clean = os.path.join(carp_med, f"yt_clean_{vid_target}.mp3")
+        archivo_mp3 = None
+        origen = ""
+        dur_probe = None
+
+        if os.path.exists(cache_clean) and os.path.getsize(cache_clean) > 1000:
+            archivo_mp3 = cache_clean
+            origen = "YOUTUBE"
+        else:
+            archivo_mc = _descargar_desde_media_cache(
+                vid_target,
+                cache_clean,
+                max_reintentos=2,
+                pausa_seg=2.0,
+                progreso_callback=actualizar_progreso,
+            )
+            if archivo_mc and os.path.exists(archivo_mc) and os.path.getsize(archivo_mc) > 1000:
+                archivo_mp3 = archivo_mc
+                origen = "YOUTUBE"
+
+        token_gh = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+        en_render = _es_entorno_render()
+
+        if not archivo_mp3 and en_render and token_gh and not os.environ.get("GITHUB_ACTIONS"):
+            dur_probe = _obtener_duracion_video_youtube(vid_target)
+            # Videos > 60 min (ej. emisiones de 2–7 horas): delegar directo a GitHub Actions para evitar OOM/timeout en Render
+            if dur_probe and dur_probe > 3600:
+                disparado_largo = _disparar_workflow_descarga_youtube(
+                    vid_target,
+                    programar=False,
+                    chat_id=chat_origen,
+                    user_id=user_id_target,
+                    entregar_mp3=True,
+                    user_nombre=user_nombre_target,
+                    msg_id_prog=m_id_prog,
+                )
+                if disparado_largo:
+                    exito_final = True
+                    dur_txt = _formatear_duracion_hms(dur_probe)
+                    actualizar_progreso(
+                        40,
+                        f"☁️ *Emisión extensa ({dur_txt}) delegada al servidor auxiliar de alta capacidad.*\n"
+                        f"⏳ *Te enviaremos el audio MP3 automáticamente (dividido en partes si supera 45 MB) en ~2–6 minutos.*"
+                    )
+                    return True
+
+        # 3. Extracción directa con respaldo (sin polling corto ciego cuando Render puede delegar entrega completa)
+        if not archivo_mp3:
+            permitir_offload_interno = not (en_render and token_gh)
+            archivo_mp3, origen = descargar_audio_youtube_robusto(
+                vid_target,
+                tit_v,
+                progreso_callback=actualizar_progreso,
+                permitir_offload_gh=permitir_offload_interno,
+                duracion_conocida_seg=dur_probe,
+            )
+
+        # 4. Si falló la descarga directa en Render y hay GITHUB_TOKEN, delegar entrega completa a GitHub Actions
+        if (not archivo_mp3 or not os.path.exists(archivo_mp3) or os.path.getsize(archivo_mp3) <= 1000) and token_gh and not os.environ.get("GITHUB_ACTIONS"):
+            disparado_off = _disparar_workflow_descarga_youtube(
+                vid_target,
+                programar=False,
+                chat_id=chat_origen,
+                user_id=user_id_target,
+                entregar_mp3=True,
+                user_nombre=user_nombre_target,
+                msg_id_prog=m_id_prog,
+            )
+            if disparado_off:
+                exito_final = True
+                actualizar_progreso(
+                    40,
+                    "☁️ *YouTube bloqueó la descarga directa; activado servidor auxiliar en la nube.*\n"
+                    "⏳ *Recibirás el audio MP3 automáticamente aquí o en tu chat privado en ~1–4 minutos.*"
+                )
+                return True
+
+        # 5. Entregar archivo MP3 (simple o dividido en partes <= 44 MB)
+        if archivo_mp3 and os.path.exists(archivo_mp3) and os.path.getsize(archivo_mp3) > 1000:
+            ok_ent, _, _ = entregar_audio_mp3_telegram(
+                vid_target=vid_target,
+                tit_v=tit_v,
+                archivo_mp3=archivo_mp3,
+                user_id_target=user_id_target,
+                user_nombre_target=user_nombre_target,
+                chat_origen=chat_origen,
+                m_id_prog=m_id_prog,
+                actualizar_progreso=actualizar_progreso,
+                auto_borrar_progreso=auto_borrar_progreso,
+            )
+            if ok_ent:
+                exito_final = True
+                return True
+            if m_id_prog and chat_origen:
+                teclado_reint = {
+                    "inline_keyboard": [
+                        [{"text": "🔄 Reintentar Audio MP3", "callback_data": f"ytmp3_{vid_target}"}]
+                    ]
+                }
+                editar_mensaje(
+                    chat_origen,
+                    m_id_prog,
+                    f"⚠️ El audio se extrajo pero Telegram rechazó el envío para: https://www.youtube.com/watch?v={vid_target}\n"
+                    f"Por favor intenta nuevamente en unos momentos.",
+                    reply_markup=teclado_reint,
+                )
+            return False
+
+        if m_id_prog and chat_origen:
+            teclado_reint = {
+                "inline_keyboard": [
+                    [{"text": "🔄 Reintentar Audio MP3", "callback_data": f"ytmp3_{vid_target}"}]
+                ]
+            }
+            editar_mensaje(
+                chat_origen,
+                m_id_prog,
+                f"⚠️ No se pudo extraer el audio del video de YouTube: https://www.youtube.com/watch?v={vid_target}\n"
+                f"Por favor intenta nuevamente en unos momentos.",
+                reply_markup=teclado_reint,
+            )
+        return False
+    finally:
+        _liberar_solicitud_ytmp3(vid_target, user_id_target, exito=exito_final)
 
 
 def guardar_audio_registrado(info_cat: dict, file_id: str = None, msg_id: int | str = None) -> None:
@@ -1534,11 +2269,11 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(texto.encode("utf-8"))
             return
-        if self.path in ("/aviso", "/aviso_previo", "/recordatorio"):
-            m_id = enviar_aviso_preparacion_sala()
-            razon = None
-            if not m_id:
-                razon = "fuera_de_ventana" if not esta_en_ventana_aviso_previo() else "ya_enviado_hoy"
+        if self.path.split("?")[0] in ("/aviso", "/aviso_previo", "/recordatorio"):
+            parsed_av = urllib.parse.urlparse(self.path)
+            qs_av = urllib.parse.parse_qs(parsed_av.query)
+            forzar_av = (qs_av.get("forzar") or ["false"])[0].strip().lower() in ("1", "true", "si", "yes")
+            m_id, razon = _manejar_peticion_http_aviso(forzar=forzar_av)
             self._send_json(200, {"status": "ok", "message_id": m_id, "skipped_reason": razon})
             return
         if self.path in ("/radar", "/escanear", "/scan"):
@@ -1909,11 +2644,11 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "error", "message": str(e_rad)}).encode())
                 return
-        if self.path in ("/aviso", "/aviso_previo", "/recordatorio"):
-            m_id = enviar_aviso_preparacion_sala()
-            razon = None
-            if not m_id:
-                razon = "fuera_de_ventana" if not esta_en_ventana_aviso_previo() else "ya_enviado_hoy"
+        if self.path.split("?")[0] in ("/aviso", "/aviso_previo", "/recordatorio"):
+            parsed_av = urllib.parse.urlparse(self.path)
+            qs_av = urllib.parse.parse_qs(parsed_av.query)
+            forzar_av = (qs_av.get("forzar") or ["false"])[0].strip().lower() in ("1", "true", "si", "yes")
+            m_id, razon = _manejar_peticion_http_aviso(forzar=forzar_av)
             self._send_json(200, {"status": "ok", "message_id": m_id, "skipped_reason": razon})
             return
         if self.path in ("/tarea", "/set_tarea"):
@@ -2610,6 +3345,8 @@ GITHUB_RAW_ULTIMO_AVISO = "https://raw.githubusercontent.com/arguellosolanogerar
 # 7:20 PM (19:20) a 7:50 PM (19:50). Bloquea cualquier disparo tardío o fuera de horario (ej. medianoche).
 AVISO_VENTANA_INICIO_MIN = 19 * 60 + 20
 AVISO_VENTANA_FIN_MIN = 19 * 60 + 50
+# Respaldo de Render: solo actúa desde las 7:32 PM (6 min después de GitHub Actions 7:26 PM)
+AVISO_RESPALDO_RENDER_MIN = 19 * 60 + 32
 
 
 def esta_en_ventana_aviso_previo(ahora: datetime | None = None) -> bool:
@@ -2621,27 +3358,28 @@ def esta_en_ventana_aviso_previo(ahora: datetime | None = None) -> bool:
 
 
 def _cargar_fecha_ultimo_aviso_remoto() -> str | None:
-    """Consulta la fecha del último aviso en GitHub (API sin caché si hay token, o raw con cache-buster)
-    para evitar duplicados entre Render y GitHub Actions."""
-    gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-    if gh_token:
-        try:
-            import base64
-            api_url = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/contents/data/meditaciones/ultimo_aviso_previo.json"
-            req_api = urllib.request.Request(api_url, headers={
-                "Authorization": f"Bearer {gh_token}",
-                "Accept": "application/vnd.github.v3+json",
-                "User-Agent": "BotAvisoPrevio"
-            })
-            with urllib.request.urlopen(req_api, timeout=5) as resp:
-                api_data = json.loads(resp.read().decode("utf-8"))
-                raw_b64 = api_data.get("content", "")
-                if raw_b64:
-                    parsed = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
-                    if isinstance(parsed, dict) and parsed.get("fecha"):
-                        return str(parsed["fecha"])
-        except Exception:
-            pass
+    """Consulta la fecha del último aviso en GitHub Contents API (sin caché CDN, con o sin token)
+    y usa raw.githubusercontent.com solo como respaldo final."""
+    gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+    try:
+        import base64
+        api_url = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/contents/data/meditaciones/ultimo_aviso_previo.json"
+        headers_api = {
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": "BotAvisoPrevio",
+        }
+        if gh_token:
+            headers_api["Authorization"] = f"Bearer {gh_token}"
+        req_api = urllib.request.Request(api_url, headers=headers_api)
+        with urllib.request.urlopen(req_api, timeout=5) as resp:
+            api_data = json.loads(resp.read().decode("utf-8"))
+            raw_b64 = api_data.get("content", "")
+            if raw_b64:
+                parsed = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("fecha"):
+                    return str(parsed["fecha"])
+    except Exception:
+        pass
     try:
         url_nocache = f"{GITHUB_RAW_ULTIMO_AVISO}?t={int(time.time() // 30)}"
         req = urllib.request.Request(url_nocache, headers={"User-Agent": "BotAvisoPrevio"})
@@ -2652,6 +3390,63 @@ def _cargar_fecha_ultimo_aviso_remoto() -> str | None:
     except Exception:
         pass
     return None
+
+
+def _aviso_workflow_ya_ejecuto_hoy(fecha_hoy: str) -> bool:
+    """Verifica vía GitHub Actions API si aviso_previo.yml ya está en curso o completó con éxito hoy (Colombia).
+    Evita condiciones de carrera entre Render y GitHub Actions a las 7:26 PM incluso antes del git push."""
+    if not fecha_hoy or os.environ.get("GITHUB_ACTIONS"):
+        return False
+    gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or GITHUB_TOKEN or "").strip()
+    try:
+        url_runs = "https://api.github.com/repos/arguellosolanogerardo-cloud/llamada-telegram/actions/workflows/aviso_previo.yml/runs?per_page=3"
+        headers = {
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": "BotAvisoPrevio",
+        }
+        if gh_token:
+            headers["Authorization"] = f"Bearer {gh_token}"
+        req = urllib.request.Request(url_runs, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tz_col = ZoneInfo("America/Bogota")
+        for run in (data.get("workflow_runs") or []):
+            created = str(run.get("created_at") or "").strip()
+            if not created:
+                continue
+            try:
+                dt_run = datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone(tz_col)
+            except Exception:
+                continue
+            if dt_run.strftime("%Y-%m-%d") != fecha_hoy:
+                continue
+            status = str(run.get("status") or "").lower()
+            conclusion = str(run.get("conclusion") or "").lower()
+            if status in ("queued", "in_progress", "waiting", "pending"):
+                return True
+            if status == "completed" and conclusion == "success":
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _manejar_peticion_http_aviso(forzar: bool = False, ahora_col: datetime | None = None) -> tuple[int | None, str | None]:
+    """Gestiona /aviso en el servidor HTTP de Render evitando colisión con aviso_previo.yml a las 7:26 PM."""
+    tz_col = ZoneInfo("America/Bogota")
+    dt_col = ahora_col.astimezone(tz_col) if ahora_col is not None else datetime.now(tz_col)
+    minutos = dt_col.hour * 60 + dt_col.minute
+    if not forzar and _es_entorno_render() and AVISO_VENTANA_INICIO_MIN <= minutos < AVISO_RESPALDO_RENDER_MIN:
+        log_debug(
+            f"Aviso previo HTTP en Render diferido ({dt_col.strftime('%H:%M')} < 19:32): "
+            f"el disparo oficial de las 7:26 PM corresponde a GitHub Actions (aviso_previo.yml)."
+        )
+        return (None, "delegado_a_github_actions_hasta_1932")
+    m_id = enviar_aviso_preparacion_sala(forzar=forzar, ahora_col=dt_col)
+    razon = None
+    if not m_id:
+        razon = "fuera_de_ventana" if not esta_en_ventana_aviso_previo(dt_col) else "ya_enviado_hoy"
+    return (m_id, razon)
 
 
 def _cargar_fecha_ultimo_aviso(incluir_remoto: bool = True) -> str | None:
@@ -2756,8 +3551,12 @@ def enviar_aviso_preparacion_sala(target_chat_id=None, forzar=False, ahora_col: 
 
     with _LOCK_AVISO:
         fecha_registrada = _cargar_fecha_ultimo_aviso(incluir_remoto=True)
-        if not forzar and (_FECHA_ULTIMO_AVISO_AUTO == fecha_hoy or fecha_registrada == fecha_hoy):
-            log_debug("Aviso previo ya enviado hoy (memoria, disco o GitHub); se omite duplicado")
+        if not forzar and (
+            _FECHA_ULTIMO_AVISO_AUTO == fecha_hoy
+            or fecha_registrada == fecha_hoy
+            or _aviso_workflow_ya_ejecuto_hoy(fecha_hoy)
+        ):
+            log_debug("Aviso previo ya enviado hoy (memoria, disco, GitHub o workflow activo); se omite duplicado")
             return None
         m_id = _enviar_aviso_preparacion_sala_impl(cid)
         if m_id:
@@ -4015,12 +4814,14 @@ def escuchar_comandos() -> None:
             try:
                 ahora = datetime.now(tz_col)
                 minutos = ahora.hour * 60 + ahora.minute
-                # Respaldo de seguridad en Render: 7:30 PM - 7:45 PM (da margen de 4 min a cron-job.org / GitHub Actions a las 7:26 PM
-                # para evitar envíos simultáneos duplicados; solo actúa si el disparo principal falló).
-                en_ventana = (19 * 60 + 30) <= minutos <= (19 * 60 + 45)
+                # Respaldo de seguridad en Render: 7:32 PM - 7:45 PM (da margen de 6 min a cron-job.org / GitHub Actions a las 7:26 PM
+                # para evitar envíos simultáneos duplicados incluso ante caché CDN; solo actúa si el disparo principal falló).
+                en_ventana = AVISO_RESPALDO_RENDER_MIN <= minutos <= (19 * 60 + 45)
+                fecha_hoy_loop = ahora.strftime("%Y-%m-%d")
                 ya_enviado = (
-                    _FECHA_ULTIMO_AVISO_AUTO == ahora.strftime("%Y-%m-%d")
-                    or _cargar_fecha_ultimo_aviso(incluir_remoto=True) == ahora.strftime("%Y-%m-%d")
+                    _FECHA_ULTIMO_AVISO_AUTO == fecha_hoy_loop
+                    or _cargar_fecha_ultimo_aviso(incluir_remoto=True) == fecha_hoy_loop
+                    or _aviso_workflow_ya_ejecuto_hoy(fecha_hoy_loop)
                 )
                 if en_ventana and not ya_enviado and time.time() - ultimo_intento >= 60:
                     ultimo_intento = time.time()
@@ -4137,6 +4938,19 @@ def escuchar_comandos() -> None:
                         u_nom = f"{u_from.get('first_name', '')} {u_from.get('last_name', '')}".strip() or "Usuario"
                         msg_id_cb = msg_cb.get("message_id")
 
+                        # Anti-doble clic: evita mensajes/descargas duplicadas para el mismo video y usuario
+                        if not _reservar_solicitud_ytmp3(vid, u_id, ventana_seg=30.0):
+                            try:
+                                url_ans = f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery"
+                                urllib.request.urlopen(urllib.request.Request(url_ans, data=json.dumps({
+                                    "callback_query_id": cb_id,
+                                    "text": "⏳ Tu solicitud de este audio ya está en proceso, por favor espera...",
+                                    "show_alert": False
+                                }).encode(), headers={"Content-Type": "application/json"}), timeout=5)
+                            except Exception:
+                                pass
+                            continue
+
                         try:
                             url_ans = f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery"
                             urllib.request.urlopen(urllib.request.Request(url_ans, data=json.dumps({
@@ -4147,148 +4961,11 @@ def escuchar_comandos() -> None:
                         except Exception:
                             pass
 
-                        def procesar_descarga_ytmp3(vid_target, user_id_target, user_nombre_target, chat_origen, msg_id_origen):
-                            from radar_youtube import obtener_titulo_video
-                            tit_v = obtener_titulo_video(vid_target) or f"Audio {vid_target}"
-
-                            m_id_prog = None
-                            if chat_origen:
-                                m_id_prog = enviar_mensaje(
-                                    chat_origen,
-                                    f"🎧 **Obteniendo audio MP3:** «{tit_v}»\n"
-                                    f"👤 *Solicitado por:* {user_nombre_target}\n\n"
-                                    f"⏳ *Conectando y analizando stream...*\n"
-                                    f"`[░░░░░░░░░░]` **5%**",
-                                    reply_to_message_id=msg_id_origen
-                                )
-
-                            last_edit = [0.0]
-                            last_p = [-1]
-
-                            def actualizar_progreso(porcentaje: int, estado: str):
-                                ahora = time.time()
-                                if porcentaje != 100 and (ahora - last_edit[0] < 1.3 or porcentaje == last_p[0]):
-                                    return
-                                last_edit[0] = ahora
-                                last_p[0] = porcentaje
-
-                                p_norm = max(0, min(100, porcentaje))
-                                b_llenos = int(round((p_norm / 100.0) * 10))
-                                b_vacios = 10 - b_llenos
-                                barra = f"`[{'█' * b_llenos}{'░' * b_vacios}]` **{p_norm}%**"
-
-                                txt_prog = (
-                                    f"🎧 **Obteniendo audio MP3:** «{tit_v}»\n"
-                                    f"👤 *Solicitado por:* {user_nombre_target}\n\n"
-                                    f"{estado}\n"
-                                    f"{barra}"
-                                )
-                                if m_id_prog and chat_origen:
-                                    editar_mensaje(chat_origen, m_id_prog, txt_prog)
-
-                            texto_fuente = "📺 **Fuente:** YouTube (Audio limpio MP3)"
-                            caption_priv = (
-                                f"🎧 **Audio descargado:** «{tit_v}»\n"
-                                f"{texto_fuente}\n"
-                                f"🔗 https://www.youtube.com/watch?v={vid_target}\n\n"
-                                f"✨ *Audio oficial solicitado para tu estudio.*"
-                            )
-                            caption_grp = (
-                                f"🎧 **Audio descargado:** «{tit_v}»\n"
-                                f"👤 Para: {user_nombre_target}\n"
-                                f"{texto_fuente}\n"
-                                f"🔗 https://www.youtube.com/watch?v={vid_target}\n\n"
-                                f"💡 *(Para recibir audios en privado, abre chat con EL ASISTENTE TOBY y presiona Iniciar).*"
-                            )
-
-                            # 1. Revisar si ya contamos con un file_id de Telegram verificado de YouTube (CLEAN)
-                            db_aud = cargar_audios_registrados()
-                            reg_clean = db_aud.get(f"YT_CLEAN_{vid_target}") if isinstance(db_aud, dict) else None
-                            fid_clean = reg_clean.get("file_id") if isinstance(reg_clean, dict) else None
-
-                            if fid_clean:
-                                actualizar_progreso(100, "⚡ *¡Audio en caché verificado! Enviando de inmediato...*")
-                                enviado_priv_fid = False
-                                if user_id_target:
-                                    ok_pf, _, _ = enviar_audio(
-                                        user_id_target,
-                                        fid_clean,
-                                        caption=caption_priv,
-                                        title=tit_v,
-                                        performer="ALANISO / Maestro Mario Carrillo"
-                                    )
-                                    enviado_priv_fid = ok_pf
-                                if enviado_priv_fid:
-                                    if m_id_prog and chat_origen:
-                                        actualizar_progreso(100, f"✅ ¡Audio entregado exitosamente a **{user_nombre_target}** en su Telegram privado! 🎧")
-                                        time.sleep(27 * 60)  # Demorar 27 minutos antes de desaparecer
-                                        eliminar_mensaje(chat_origen, m_id_prog)
-                                    return
-                                if chat_origen:
-                                    ok_gf, _, _ = enviar_audio(
-                                        chat_origen,
-                                        fid_clean,
-                                        caption=caption_grp,
-                                        title=tit_v,
-                                        performer="ALANISO / Maestro Mario Carrillo"
-                                    )
-                                    if m_id_prog:
-                                        actualizar_progreso(100, "✅ *¡Audio completado y entregado con éxito aquí en el grupo!* 🎧")
-                                        time.sleep(27 * 60)  # Demorar 27 minutos antes de desaparecer
-                                        eliminar_mensaje(chat_origen, m_id_prog)
-                                    return
-
-                            # 2. Extraer o cargar desde YouTube con reporte de progreso en vivo
-                            archivo_mp3, origen = descargar_audio_youtube_robusto(vid_target, tit_v, progreso_callback=actualizar_progreso)
-
-                            if archivo_mp3 and os.path.exists(archivo_mp3) and os.path.getsize(archivo_mp3) > 1000:
-                                actualizar_progreso(92, "📤 *Subiendo archivo de audio a Telegram...*")
-                                enviado_priv = False
-                                f_id_subido = None
-                                if user_id_target:
-                                    ok_priv, _, f_id_p = enviar_audio(
-                                        user_id_target,
-                                        archivo_mp3,
-                                        caption=caption_priv,
-                                        title=tit_v,
-                                        performer="ALANISO / Maestro Mario Carrillo"
-                                    )
-                                    enviado_priv = ok_priv
-                                    f_id_subido = f_id_p
-
-                                if not enviado_priv and chat_origen:
-                                    ok_grp, _, f_id_g = enviar_audio(
-                                        chat_origen,
-                                        archivo_mp3,
-                                        caption=caption_grp,
-                                        title=tit_v,
-                                        performer="ALANISO / Maestro Mario Carrillo"
-                                    )
-                                    f_id_subido = f_id_subido or f_id_g
-
-                                if f_id_subido:
-                                    guardar_audio_registrado(
-                                        {"video_id": f"CLEAN_{vid_target}", "titulo": tit_v, "fuente": "YOUTUBE"},
-                                        file_id=f_id_subido
-                                    )
-
-                                if enviado_priv:
-                                    actualizar_progreso(100, f"✅ ¡Audio entregado exitosamente a **{user_nombre_target}** en su Telegram privado! 🎧")
-                                else:
-                                    actualizar_progreso(100, "✅ *¡Audio completado y entregado con éxito aquí en el grupo!* 🎧")
-
-                                if m_id_prog and chat_origen:
-                                    time.sleep(27 * 60)  # Demorar 27 minutos antes de desaparecer
-                                    eliminar_mensaje(chat_origen, m_id_prog)
-                            else:
-                                if m_id_prog and chat_origen:
-                                    editar_mensaje(
-                                        chat_origen,
-                                        m_id_prog,
-                                        f"⚠️ No se pudo extraer el audio del video de YouTube: https://www.youtube.com/watch?v={vid_target}\nPor favor intenta nuevamente en unos momentos."
-                                    )
-
-                        threading.Thread(target=procesar_descarga_ytmp3, args=(vid, u_id, u_nom, chat_id_cb, msg_id_cb), daemon=True).start()
+                        threading.Thread(
+                            target=procesar_descarga_ytmp3,
+                            args=(vid, u_id, u_nom, chat_id_cb, msg_id_cb),
+                            daemon=True,
+                        ).start()
                         continue
 
                     elif cb_data.startswith("yttarea_"):
