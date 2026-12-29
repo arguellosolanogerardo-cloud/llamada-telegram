@@ -3142,6 +3142,8 @@ async def main() -> None:
                 recortar_audio_mp3,
                 recortar_caption_telegram,
                 recortar_clip_retroactivo,
+                resolver_parametros_captura_vivo,
+                resolver_ventana_captura_job,
                 transcribir_tramo_audio,
             )
             ring_buffer_vivo = RingBufferAudioVivo(max_seconds=180.0, sample_rate=GRAB_SAMPLE_RATE, channels=GRAB_CANALES)
@@ -3263,37 +3265,16 @@ async def main() -> None:
                         modo_j = "vivo"
 
                 if modo_j == "reproduccion" and ruta_src_rep:
-                    t_ini_job = job.get("t_inicio")
-                    t_fin_job = job.get("t_fin")
                     t_ref = float(job.get("timestamp_t") or posicion_actual() or 0.0)
-                    if t_ini_job is not None and t_fin_job is not None and float(t_fin_job) > float(t_ini_job):
-                        t_ini = max(0.0, float(t_ini_job))
-                        t_fin = float(t_fin_job)
-                        if dur_src_rep > 0:
-                            t_fin = min(dur_src_rep, t_fin)
-                        if t_fin - t_ini > 300.0:
-                            t_ini = t_fin - 300.0
-                        if t_fin - t_ini < 1.0:
-                            t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_src_rep)
-                    elif pre_seg_job is not None or post_seg_job is not None:
-                        pre_s = float(pre_seg_job if pre_seg_job is not None else 120.0)
-                        post_s = float(post_seg_job if post_seg_job is not None else 60.0)
-                        t_ini, t_fin = calcular_ventana_menos2_mas1(t_ref, pre_s, post_s, dur_src_rep)
-                    else:
-                        t_ini, t_fin = calcular_ventana_retroactiva(t_ref, ventana_j, dur_src_rep)
+                    t_ini, t_fin = resolver_ventana_captura_job(job, t_ref, dur_src_rep)
                     ruta_src_audio = ruta_src_rep
                     ruta_src_video = car_src_rep
                 elif modo_j == "vivo" and ring_buffer_vivo is not None and ring_buffer_vivo.duration_seconds() >= 2.0:
-                    espera_post = min(60.0, max(0.0, float(post_seg_job or 0.0)))
+                    espera_post, seg_exportar = resolver_parametros_captura_vivo(job)
                     if espera_post > 0.0:
                         t_limite = time.time() + espera_post
                         while time.time() < t_limite and not reproduciendo_meditacion:
                             time.sleep(min(1.0, max(0.1, t_limite - time.time())))
-                    seg_exportar = (
-                        min(180.0, float(pre_seg_job or 120.0) + espera_post)
-                        if (pre_seg_job is not None or post_seg_job is not None)
-                        else ventana_j
-                    )
                     ruta_wav_tmp = os.path.join(carp_tmp, f"vivo_{ts_id}.wav")
                     dur_exp = ring_buffer_vivo.export_wav(ruta_wav_tmp, last_seconds=seg_exportar)
                     if dur_exp <= 1.0:

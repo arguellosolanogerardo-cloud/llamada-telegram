@@ -11,6 +11,8 @@ from captura_viral import (
     generar_subtitulos_ass,
     recortar_audio_mp3,
     recortar_clip_retroactivo,
+    resolver_parametros_captura_vivo,
+    resolver_ventana_captura_job,
     transcribir_tramo_audio,
 )
 
@@ -55,6 +57,25 @@ class TestCapturaTranscripcionUnicaVentana(unittest.TestCase):
         t_ini2, t_fin2 = calcular_ventana_menos2_mas1(40.0, pre_seg=120.0, post_seg=60.0, duracion_total=1783.0)
         self.assertEqual(t_ini2, 0.0)
         self.assertEqual(t_fin2, 100.0)
+
+    def test_job_legado_sin_pre_post_usa_siempre_3_minutos_menos2_mas1(self):
+        """Incluso si Render envía un job legado con ventana_seg=120 sin pre_seg/post_seg, debe recortar 3 min (-2/+1)."""
+        job_legado = {"id": "cap_test", "timestamp_t": 1055.1, "ventana_seg": 120.0, "modo": "reproduccion"}
+        t_ini, t_fin = resolver_ventana_captura_job(job_legado, t_ref=1055.1, duracion_total=1777.1)
+        self.assertEqual((t_ini, t_fin), (935.1, 1115.1))
+        self.assertAlmostEqual(t_fin - t_ini, 180.0, places=1)
+
+        # Modo vivo sin pre_seg/post_seg también debe esperar +60s y exportar 180s (-2/+1)
+        espera_post, seg_exp = resolver_parametros_captura_vivo({"id": "cap_vivo", "ventana_seg": 120.0, "modo": "vivo"})
+        self.assertEqual((espera_post, seg_exp), (60.0, 180.0))
+
+        # Si el editor WebApp envía t_inicio/t_fin explícitos, se respeta el recorte manual
+        t_ini_ed, t_fin_ed = resolver_ventana_captura_job(
+            {"t_inicio": 300.0, "t_fin": 345.0, "ventana_seg": 45.0},
+            t_ref=345.0,
+            duracion_total=1777.1,
+        )
+        self.assertEqual((t_ini_ed, t_fin_ed), (300.0, 345.0))
 
     def test_pipeline_completo_mp3_karaoke_y_transcripcion(self):
         """Verifica que un audio real produzca: 1) .MP3 válido, 2) ASS con \\kf karaoke, 3) MP4 quemado y 4) HTML expandible."""

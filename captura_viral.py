@@ -108,6 +108,58 @@ def calcular_ventana_menos2_mas1(
     return round(inicio, 2), round(fin, 2)
 
 
+def resolver_ventana_captura_job(
+    job: dict,
+    t_ref: float,
+    duracion_total: Optional[float] = None,
+    pre_default: float = 120.0,
+    post_default: float = 60.0,
+) -> tuple[float, float]:
+    """Resuelve [t_inicio, t_fin] para un job de captura en modo reproducción.
+
+    - Si el job trae un recorte manual explícito (`t_inicio` y `t_fin` desde el editor WebApp),
+      se respeta ese intervalo acotado a la pista y a un máximo de 300s.
+    - En cualquier otro caso (botón rojo de captura, incluso si Render envía un payload legado
+      sin `pre_seg`/`post_seg` y con `ventana_seg=120`), siempre aplica la ventana [-2 min / +1 min]
+      (3 minutos totales a partir del instante en que se oprime el botón).
+    """
+    t_ini_job = job.get("t_inicio")
+    t_fin_job = job.get("t_fin")
+    if t_ini_job is not None and t_fin_job is not None and float(t_fin_job) > float(t_ini_job):
+        t_ini = max(0.0, float(t_ini_job))
+        t_fin = float(t_fin_job)
+        if duracion_total is not None and float(duracion_total) > 0:
+            t_fin = min(float(duracion_total), t_fin)
+        if t_fin - t_ini > 300.0:
+            t_ini = t_fin - 300.0
+        if t_fin - t_ini >= 1.0:
+            return round(t_ini, 2), round(t_fin, 2)
+
+    pre_raw = job.get("pre_seg")
+    post_raw = job.get("post_seg")
+    pre_s = float(pre_raw) if pre_raw is not None else float(pre_default)
+    post_s = float(post_raw) if post_raw is not None else float(post_default)
+    return calcular_ventana_menos2_mas1(t_ref, pre_s, post_s, duracion_total)
+
+
+def resolver_parametros_captura_vivo(
+    job: dict,
+    pre_default: float = 120.0,
+    post_default: float = 60.0,
+) -> tuple[float, float]:
+    """Resuelve `(espera_post_seg, seg_exportar)` para captura en vivo [-2 min / +1 min].
+
+    Siempre garantiza por defecto +60s hacia adelante y 180s (3 min) totales de exportación,
+    incluso si el payload proviene de una instancia de Render sin `pre_seg`/`post_seg`.
+    """
+    pre_raw = job.get("pre_seg")
+    post_raw = job.get("post_seg")
+    pre_s = max(0.0, min(300.0, float(pre_raw) if pre_raw is not None else float(pre_default)))
+    post_s = max(0.0, min(60.0, float(post_raw) if post_raw is not None else float(post_default)))
+    seg_exportar = min(180.0, max(5.0, pre_s + post_s))
+    return round(post_s, 2), round(seg_exportar, 2)
+
+
 def generar_nombre_archivo_mp3(titulo: str, t_inicio: float = 0.0) -> str:
     """Genera un nombre de archivo .mp3 limpio y legible para Telegram."""
     texto = unicodedata.normalize("NFKD", str(titulo or "Momento_Especial"))
