@@ -425,5 +425,13 @@
     "titulo": "Ya llegamos al final del tiempo de esta misión",
     "indice": 49,
     "fecha_iso": "2026-12-27"
+  },
+  {
+    "fecha": "2026-12-28 21:37:04",
+    "tipo": "MEDITACION",
+    "numero": 1065,
+    "titulo": "El apocalipsis es el fin del mal",
+    "indice": 50,
+    "fecha_iso": "2026-12-28"
   }
 ]
