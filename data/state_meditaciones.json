@@ -1,10 +1,10 @@
 {
-  "fecha_actualizacion": "2026-12-29",
-  "indice": 52,
+  "fecha_actualizacion": "2026-12-30",
+  "indice": 53,
   "tipo_programado": "MEDITACION",
-  "numero_programado": 1063,
-  "ultimo_reproducido": 1064,
+  "numero_programado": 1062,
+  "ultimo_reproducido": 1063,
   "ultimo_tipo": "MEDITACION",
   "override": false,
-  "descripcion": "Completado MEDITACION #1064 el 2026-12-29. Siguiente programado: MEDITACION #1063 (índice 52)"
+  "descripcion": "Completado MEDITACION #1063 el 2026-12-30. Siguiente programado: MEDITACION #1062 (índice 53)"
 }
